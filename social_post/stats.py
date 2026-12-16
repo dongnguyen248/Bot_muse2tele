@@ -29,7 +29,8 @@ from pathlib import Path
 import net_slot
 from fanpage_jobs import DATA_DIR, LOG_DIR
 from fox_common import (EXIT_ERROR, EXIT_FOX_UNAVAILABLE, EXIT_OK, FoxError, FoxSession, FoxUnavailable,
-                        close_work_tab, eval_retry, log, open_work_tab, save_shot, wait_for)
+                        close_work_tab, eval_retry, launch_with_retry, log, open_work_tab, renew_work_tab,
+                        save_shot, wait_for)
 
 STATS_DIR = DATA_DIR / "stats"
 POST_MAP = DATA_DIR / "post_map.json"
@@ -487,6 +488,60 @@ def save(profile, snap):
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+MAX_PLATFORM_RETRIES = 2
+RETRY_BACKOFF_SECONDS = (2, 5)
+
+
+def _is_browser_crash(err: FoxError) -> bool:
+    """True khi trinh duyet / Playwright driver bi tat hoac mat ket noi giua chung."""
+    msg = (err.detail or "").lower()
+    if err.status in (409, 422, 503, 504) and any(
+        k in msg for k in ("not running", "connection closed", "driver", "did not respond", "target closed", "has been closed")
+    ):
+        return True
+    return err.status == 409
+
+
+def _recover_browser(fb) -> bool:
+    """Khoi dong lai profile khi bi crash giua chung va mo lai tab lam viec."""
+    try:
+        if fb.is_running():
+            fb.wait_ready(timeout=60)
+        else:
+            launch_with_retry(fb, attempts=2, timeout=180)
+        open_work_tab(fb)
+        return True
+    except (FoxError, Exception) as exc:
+        log(f"Khong khoi phuc duoc trinh duyet: {exc}")
+        return False
+
+
+def _run_platform_with_recovery(fb, platform, run, events):
+    """Chay doc 1 nen tang; tu mo lai trinh duyet va thu lai toi da MAX_PLATFORM_RETRIES lan neu crash."""
+    for attempt in range(MAX_PLATFORM_RETRIES + 1):
+        try:
+            r = run(fb, events)
+            log(f"{platform}: {len(r.get('posts') or [])} bai, follower {r.get('followers')}")
+            return r
+        except FoxError as e:
+            if e.status in (0, 401):
+                raise
+            if attempt < MAX_PLATFORM_RETRIES and _is_browser_crash(e):
+                wait_s = RETRY_BACKOFF_SECONDS[min(attempt, len(RETRY_BACKOFF_SECONDS) - 1)]
+                log(f"{platform} gap loi trinh duyet ({e}); doi {wait_s}s roi khoi dong lai ({attempt + 1}/{MAX_PLATFORM_RETRIES})")
+                time.sleep(wait_s)
+                if _recover_browser(fb):
+                    continue
+            log(f"LOI {platform}: {e}")
+            shot(fb, fb.profile, platform)
+            return {"platform": platform, "error": str(e)[:200]}
+        except Exception as e:
+            err_msg = f"{type(e).__name__}: {e}"[:200]
+            log(f"LOI {platform}: {err_msg}")
+            shot(fb, fb.profile, platform)
+            return {"platform": platform, "error": err_msg}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--profile", required=True)
@@ -536,20 +591,13 @@ def main():
         with FoxSession(a.profile, need_upload=False) as fb:
             open_work_tab(fb)
             try:
-                for platform, run in jobs:
+                for idx, (platform, run) in enumerate(jobs):
+                    if idx > 0:
+                        # Dong tab cu / iframe con sot lai giua cac nen tang de tranh race condition khi dieu huong.
+                        renew_work_tab(fb)
+                        time.sleep(0.5)
                     log(f"Doc {platform}...")
-                    try:
-                        r = run(fb, events)
-                        log(f"{platform}: {len(r.get('posts') or [])} bai, follower {r.get('followers')}")
-                    except FoxError as e:
-                        if e.status in (0, 401):
-                            raise
-                        r = {"platform": platform, "error": str(e)[:200]}
-                        shot(fb, a.profile, platform)
-                    except Exception as e:
-                        r = {"platform": platform, "error": f"{type(e).__name__}: {e}"[:200]}
-                        log(f"LOI {platform}: {r['error']}")
-                        shot(fb, a.profile, platform)
+                    r = _run_platform_with_recovery(fb, platform, run, events)
                     snap["platforms"].append(r)
             finally:
                 close_work_tab(fb)

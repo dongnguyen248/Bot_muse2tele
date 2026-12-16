@@ -161,9 +161,9 @@ class PageController:
 
     # --- actions ----------------------------------------------------------
 
-    async def navigate(self, url: str, wait_until: str = "load") -> dict[str, Any]:
+    async def navigate(self, url: str, wait_until: str = "load", timeout: int = 45_000) -> dict[str, Any]:
         page = await self._page()
-        await page.goto(_check_url(url), wait_until=wait_until)
+        await page.goto(_check_url(url), wait_until=wait_until, timeout=timeout)
         return await self._describe(page)
 
     async def back(self) -> dict[str, Any]:

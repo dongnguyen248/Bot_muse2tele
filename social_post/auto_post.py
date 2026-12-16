@@ -31,6 +31,7 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -38,10 +39,13 @@ import time
 import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 
 import fanpage_jobs
+import fb_personal_post
+import fb_safety
 import net_slot
 import post_kit
 import post_routes
@@ -66,7 +70,13 @@ RUN_TIMEOUT = 3600           # 1 lan chay script dang bai toi da bay nhieu giay
 EXIT_NOT_LOGGED_IN = 3
 EXIT_FOX = (4, 5)            # FoxProfile chua san sang: thu lai sau, khong tinh lan loi
 EXIT_WRONG_ACCOUNT = 6       # Trang / tai khoan TikTok dang nhap khong khop bang dang bai: bo ngay
+EXIT_COOLDOWN = fb_safety.EXIT_COOLDOWN  # 6: profile dang trong cooldown Facebook (checkpoint/han che)
+EXIT_UNCERTAIN = fb_safety.EXIT_UNCERTAIN  # 8: da bam Dang nhung chua xac minh duoc (KHONG retry)
+EXIT_DRYRUN_REQUIRED = fb_safety.EXIT_DRYRUN_REQUIRED  # 10: chua co dry-run dat gan day cho cau hinh hien tai
 EXIT_DAILY_LIMIT = 7         # YouTube: kenh dat gioi han tai len hang ngay -> hen lai sau 24h, khong tinh lan loi
+VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+# De trong = giu gio may OS cho cac nen tang cu; rieng fb_personal luon dung Asia/Ho_Chi_Minh
+AUTO_POST_TZ = os.environ.get("AUTO_POST_TZ", "").strip()
 DAILY_LIMIT_WAIT_HOURS = 24
 EXIT_DUPLICATE = 100         # (noi bo) dich da dang video nay truoc day: coi nhu xong, khong bao "da dang"
 MAP_FILE = DATA_DIR / "post_map.json"
@@ -102,8 +112,13 @@ def log(msg: str) -> None:
 
 # ---------- FoxProfile ----------
 
+def fb_personal_enabled(profile_name: str) -> bool:
+    """Doc co auto_post_fb_personal tu post_map.json (mac dinh TAT)."""
+    return bool(fb_personal_post.load_fb_personal_config(profile_name).get("enabled"))
+
+
 def enabled_profiles() -> list[dict]:
-    """Profile co it nhat 1 o tick tu dong dang."""
+    """Profile co it nhat 1 o tick tu dong dang (hoac bat auto_post_fb_personal trong post_map.json)."""
     headers = {"Authorization": f"Bearer {FOX_TOKEN}"} if FOX_TOKEN else {}
     r = requests.get(f"{FOX_URL}/api/v1/profiles", headers=headers, timeout=15,
                      proxies={"http": None, "https": None})
@@ -113,7 +128,8 @@ def enabled_profiles() -> list[dict]:
     HOLDER_TICKS.update({p["name"]: {k: bool(p.get(f"auto_post_{k}")) for k in ("fanpage", "tiktok", "youtube")}
                          for p in every if p.get("name")})
     return [p for p in every
-            if p.get("auto_post_fanpage") or p.get("auto_post_tiktok") or p.get("auto_post_youtube")]
+            if p.get("auto_post_fanpage") or p.get("auto_post_tiktok") or p.get("auto_post_youtube")
+            or fb_personal_enabled(p.get("name") or "")]
 
 
 # o tick tu dong dang cua MOI profile (doc cung enabled_profiles): kenh cua profile khac chi nhan video khi profile giu
@@ -364,6 +380,8 @@ def platforms_for(item: Path, profile: dict) -> list[str]:
         out.append("fanpage")
     if profile.get("auto_post_youtube") and is_video:
         out.append("youtube")
+    if is_video and fb_personal_enabled(profile["name"]):
+        out.append("fb_personal")
     return out
 
 
@@ -378,15 +396,18 @@ def targets_for(item: Path, profile: dict) -> dict[str, dict]:
     """Dich cua file: id -> {"platform", "holder", "keys"} theo Bang dang bai (doc lai moi lan). Video co chu de da
     chon kenh: dung kenh cua chu de; chua chon / khong co chu de: theo routes (topic_wait chan dang khi chua chon)."""
     profiles, routes = post_routes.load(MAP_FILE)
-    order = {"tiktok": 0, "fanpage": 1, "youtube": 2}
+    order = {"tiktok": 0, "fanpage": 1, "youtube": 2, "fb_personal": 3}
     platforms = platforms_for(item, profile)
+    route_platforms = [p for p in platforms if p != "fb_personal"]
     _, found = post_routes.topic_route(profiles, post_routes.load_tags(MAP_FILE), profile["name"], topic_of(item),
-                                       platforms)
+                                       route_platforms)
     if found is None:
-        found = post_routes.targets(profiles, routes, profile["name"], platforms)
+        found = post_routes.targets(profiles, routes, profile["name"], route_platforms)
     found = {t: d for t, d in found.items()
              if d["holder"] == profile["name"] or HOLDER_TICKS.get(d["holder"], {}).get(d["platform"], True)}
-    return dict(sorted(found.items(), key=lambda kv: order[kv[1]["platform"]]))
+    if "fb_personal" in platforms:
+        found["fb_personal"] = {"platform": "fb_personal", "holder": profile["name"], "keys": [profile["name"]]}
+    return dict(sorted(found.items(), key=lambda kv: order.get(kv[1]["platform"], 9)))
 
 
 def topic_state(item: Path, profile: dict) -> tuple[str, str]:
@@ -480,7 +501,7 @@ def take_net_slot(who: str) -> str:
 def note_upload(code: int, seconds: float, profile: str, item: Path, target: str, holder: str) -> None:
     """Dem cac lan tai len bi treo lien tiep (loi chung sau >= STALL_SECONDS); du NET_STALL_LIMIT lan -> nghi dang tat
     ca NET_BACKOFF_MIN phut thay vi de cac kenh khac tiep tuc treo va ton luot loi."""
-    if code in (0, EXIT_DUPLICATE):
+    if code in (0, EXIT_DUPLICATE, EXIT_UNCERTAIN):
         NET["stalls"] = 0
         return
     if code in (EXIT_NOT_LOGGED_IN, EXIT_WRONG_ACCOUNT, EXIT_DAILY_LIMIT, *EXIT_FOX) or seconds < STALL_SECONDS:
@@ -526,6 +547,31 @@ def mapped(profile: str) -> dict:
 
 
 # ---------- Khung gio, gioi han moi ngay, chong dang trung ----------
+
+def now_vn() -> datetime:
+    """Gio hien tai theo Asia/Ho_Chi_Minh (naive wall-clock de so khung gio / ngay VN)."""
+    return datetime.now(VN_TZ).replace(tzinfo=None)
+
+
+def _to_vn(dt: datetime) -> datetime:
+    """Doi datetime naive (gio may OS) sang gio VN (naive)."""
+    os_tz = datetime.now().astimezone().tzinfo
+    return dt.replace(tzinfo=os_tz).astimezone(VN_TZ).replace(tzinfo=None)
+
+
+def _vn_to_local(dt_vn: datetime) -> datetime:
+    """Doi datetime naive (gio VN) ve gio may OS (naive) de ghi next_at nhat quan voi due()."""
+    os_tz = datetime.now().astimezone().tzinfo
+    return dt_vn.replace(tzinfo=VN_TZ).astimezone(os_tz).replace(tzinfo=None)
+
+
+def _now_for_platform(platform: str) -> datetime:
+    if platform == "fb_personal":
+        return now_vn()
+    if AUTO_POST_TZ:
+        return datetime.now(ZoneInfo(AUTO_POST_TZ)).replace(tzinfo=None)
+    return datetime.now()
+
 
 def windows(raw) -> list[tuple[int, int]]:
     """'11-13, 19-23' -> [(11, 13), (19, 23)]; [] = luc nao cung dang. 22-2 la qua nua dem."""
@@ -574,7 +620,7 @@ def load_history() -> list[dict]:
 
 
 def record_posts(profile: str, platform: str, fp: str, keys: list[str], item: Path | None = None, url: str = "",
-                 caption: str = "") -> None:
+                 caption: str = "", note: str = "") -> None:
     """Ghi lich su dang (de chong trung + dem gioi han moi ngay + ban sua thay ban cu). Giu HISTORY_KEEP_DAYS ngay."""
     if DRY_RUN or not keys:
         return
@@ -585,7 +631,8 @@ def record_posts(profile: str, platform: str, fp: str, keys: list[str], item: Pa
     extra = {"name": name, "ver": ver, "file": item.name} if name else {}
     hist += [{"fp": fp, "profile": profile, "platform": platform, "key": k, "at": now.isoformat(timespec="minutes"),
               **extra, **({"url": url} if url else {}),
-              **({"caption": caption[:500]} if caption else {})} for k in keys]
+              **({"caption": caption[:500]} if caption else {}),
+              **({"note": note} if note else {})} for k in keys]
     _save_history(hist)
 
 
@@ -659,10 +706,21 @@ def last_posted(keys: list[str]) -> datetime | None:
         return None
 
 
-def posted_today(keys: list[str], when: datetime) -> int:
+def posted_today(keys: list[str], when: datetime, as_vn: bool = False) -> int:
     """So bai (video khac nhau) trong ngay tren kenh nhieu bai nhat trong cac kenh nay."""
     day = when.date().isoformat()
-    hist = [h for h in load_history() if h.get("at", "")[:10] == day]
+    hist = []
+    for h in load_history():
+        at_s = h.get("at", "")
+        if not at_s:
+            continue
+        if as_vn:
+            try:
+                at_s = _to_vn(datetime.fromisoformat(at_s)).isoformat(timespec="minutes")
+            except ValueError:
+                continue
+        if at_s[:10] == day:
+            hist.append(h)
     return max([len({h["fp"] for h in hist if h.get("key") == k}) for k in keys] or [0])
 
 
@@ -810,7 +868,55 @@ def post_youtube(profile: str, holder: str, keys: list[str], item: Path, caption
     return code
 
 
-POSTERS = {"tiktok": post_tiktok, "fanpage": post_fanpage, "youtube": post_youtube}
+def all_fb_keys_for(holder: str) -> list[str]:
+    """Moi khoa lich su Facebook cua cung 1 phien trinh duyet (ca Fanpage lan trang ca nhan) de gian cach an toan."""
+    page_keys = [f"fb:{p['id']}" for p in mapped(holder)["fanpages"]]
+    return [f"fb_personal:{holder.lower()}"] + page_keys
+
+
+def post_fb_personal(profile: str, holder: str, keys: list[str], item: Path, caption: str, dry: bool,
+                     tag: str = "") -> int:
+    if fb_safety.is_emergency_stopped():
+        log(f"'{profile}': phat hien file fb_personal.STOP -> dung dang trang ca nhan")
+        return EXIT_COOLDOWN
+    in_cd, cd_msg = fb_safety.is_in_cooldown(holder)
+    if in_cd:
+        log(f"'{profile}': {holder} dang trong {cd_msg} -> hoan dang trang ca nhan")
+        return EXIT_COOLDOWN
+    fp = fingerprint(item)
+    personal_keys = [f"fb_personal:{holder.lower()}"]
+    done_before = posted_keys(fp)
+    if any(k in done_before for k in personal_keys) or name_status(item, personal_keys)[0]:
+        log(f"'{profile}': {item.name} da dang len trang ca nhan ({holder}) truoc day (trung) -> bo qua")
+        return EXIT_DUPLICATE
+    cfg = fb_personal_post.load_fb_personal_config(holder)
+    if not dry and cfg.get("require_dryrun", True):
+        sig = fb_safety.config_signature(cfg["mode"], cfg["privacy"], fb_personal_post.SELECTORS)
+        ok_dr, why_dr = fb_safety.check_dryrun_marker(holder, cfg["mode"], cfg["privacy"], sig, cfg["dryrun_max_age_hours"])
+        if not ok_dr:
+            log(f"'{profile}': {why_dr} -> hoan dang that fb_personal")
+            return EXIT_DRYRUN_REQUIRED
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    cap_file = JOBS_DIR / f"{job_name(profile, item, tag)}.fb_personal.txt"
+    cap_file.write_text(caption, encoding="utf-8")
+    args = ["fb_personal_post.py", "--profile", holder, "--video", str(item), "--caption-file", str(cap_file),
+            "--mode", cfg["mode"], "--privacy", cfg["privacy"]]
+    code = run_script(args + (["--dry-run"] if dry else []))
+    if code in (0, EXIT_UNCERTAIN) and not dry:
+        record_posts(
+            profile,
+            "fb_personal",
+            fp,
+            [f"fb_personal:{holder.lower()}"],
+            item,
+            output_value("FB_PERSONAL_URL:") if code == 0 else "",
+            caption=caption,
+            note="uncertain" if code == EXIT_UNCERTAIN else "",
+        )
+    return code
+
+
+POSTERS = {"tiktok": post_tiktok, "fanpage": post_fanpage, "youtube": post_youtube, "fb_personal": post_fb_personal}
 UNMAPPED = {"fanpage": ("fanpages", "Trang Facebook"), "tiktok": ("tiktok", "tai khoan TikTok"),
             "youtube": ("youtube", "kenh YouTube")}
 
@@ -991,7 +1097,12 @@ def process_profile(profile: dict, state: dict, dry: bool, retry: bool = False) 
                 continue
             dest = dests[t]
             if dest["keys"]:
-                old = name_status(item, post_routes.history_keys(dest["platform"], dest["keys"]))[1]
+                hist_keys = (
+                    [f"fb_personal:{dest['holder'].lower()}"]
+                    if dest["platform"] == "fb_personal"
+                    else post_routes.history_keys(dest["platform"], dest["keys"])
+                )
+                old = name_status(item, hist_keys)[1]
                 if old:
                     held += [{**o, "target": t, "holder": dest["holder"]} for o in old]
                     target["next_at"] = (now + timedelta(minutes=REPLACE_RECHECK_MIN)).isoformat(timespec="minutes")
@@ -1011,22 +1122,89 @@ def process_profile(profile: dict, state: dict, dry: bool, retry: bool = False) 
                 continue
             if holder != name and (browser_busy(holder) or is_paused(holder, load_control())):
                 continue  # trinh duyet profile giu kenh dang ban / dang tam dung: luot sau
+            if platform == "fb_personal" and any(
+                dests[k]["platform"] == "fanpage" and v.get("status") == "pending"
+                for k, v in entry.items()
+                if k in dests
+            ):
+                target["next_at"] = (now + timedelta(minutes=5)).isoformat(timespec="minutes")
+                target["error"] = "cho Fanpage dang truoc"
+                log(f"'{name}' {t}: {item.name} cho Fanpage dang truoc -> hen {target['next_at']}")
+                save_state(state)
+                continue
+            if platform == "fb_personal" and fb_safety.is_emergency_stopped():
+                target["next_at"] = (now + timedelta(minutes=60)).isoformat(timespec="minutes")
+                target["error"] = "da bat cong tac khan cap fb_personal.STOP"
+                log(f"'{name}' {t}: phat hien data/fb_personal.STOP -> hoan")
+                save_state(state)
+                continue
+            if platform in ("fanpage", "fb_personal"):
+                in_cd, cd_msg = fb_safety.is_in_cooldown(holder)
+                if in_cd:
+                    target["next_at"] = (now + timedelta(minutes=60)).isoformat(timespec="minutes")
+                    target["error"] = cd_msg
+                    log(f"'{name}' {t}: {holder} dang trong {cd_msg} -> hoan")
+                    save_state(state)
+                    continue
+            if platform == "fb_personal" and not dry:
+                fb_cfg_dr = fb_personal_post.load_fb_personal_config(holder)
+                if fb_cfg_dr.get("require_dryrun", True):
+                    sig_dr = fb_safety.config_signature(fb_cfg_dr["mode"], fb_cfg_dr["privacy"], fb_personal_post.SELECTORS)
+                    ok_dr, why_dr = fb_safety.check_dryrun_marker(
+                        holder, fb_cfg_dr["mode"], fb_cfg_dr["privacy"], sig_dr, fb_cfg_dr["dryrun_max_age_hours"]
+                    )
+                    if not ok_dr:
+                        target["next_at"] = (now + timedelta(minutes=60)).isoformat(timespec="minutes")
+                        if target.get("error") != why_dr:
+                            target["error"] = why_dr
+                            add_event(name, item, t, "dryrun_required", why_dr, holder=holder)
+                        log(f"'{name}' {t}: {why_dr} -> hoan toi {target['next_at']}")
+                        save_state(state)
+                        continue
             entry_map = mapped(holder)  # gioi han, khung gio, cach toi thieu: cua profile giu kenh
-            keys = post_routes.history_keys(platform, dest["keys"])
+            keys = [f"fb_personal:{holder.lower()}"] if platform == "fb_personal" else post_routes.history_keys(platform, dest["keys"])
             # Khung gio dang + gioi han bai moi ngay (Bang dang bai): chua toi luot thi hen lai, khong tinh lan loi
             wait_until = None
-            if not in_window(entry_map["hours"], now):
+            if platform == "fb_personal":
+                now_fb = _now_for_platform("fb_personal")
+                fb_cfg = fb_personal_post.load_fb_personal_config(holder)
+                fb_wins = windows(fb_cfg.get("hours")) or entry_map["hours"]
+                fb_all_keys = all_fb_keys_for(holder)
+                last_fb = last_posted(fb_all_keys)
+                last_fb_vn = _to_vn(last_fb) if last_fb else None
+                min_gap_td = timedelta(hours=float(fb_cfg["min_gap_hours"]))
+                if not in_window(fb_wins, now_fb):
+                    wait_until = _vn_to_local(next_window(fb_wins, now_fb))
+                    why = "ngoai khung gio dang fb_personal (gio VN)"
+                elif posted_today(keys, now_fb, as_vn=True) >= int(fb_cfg["max_per_day"]):
+                    tomorrow_vn = (now_fb + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+                    wait_until = _vn_to_local(next_window(fb_wins, tomorrow_vn))
+                    why = f"da du {fb_cfg['max_per_day']} bai fb_personal/ngay"
+                elif last_fb_vn and now_fb - last_fb_vn < min_gap_td:
+                    jitter = random.randint(0, max(0, int(fb_cfg.get("jitter_minutes") or 15)))
+                    wait_until = _vn_to_local(next_window(fb_wins, last_fb_vn + min_gap_td + timedelta(minutes=jitter)))
+                    why = f"cach bai Facebook truoc chua du {fb_cfg['min_gap_hours']}h"
+            elif not in_window(entry_map["hours"], now):
                 wait_until, why = next_window(entry_map["hours"], now), "ngoai khung gio dang"
             elif entry_map["max_per_day"] and posted_today(keys, now) >= entry_map["max_per_day"]:
                 tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
                 wait_until = next_window(entry_map["hours"], tomorrow)
                 why = f"da du {entry_map['max_per_day']} bai/ngay"
-            elif entry_map["min_gap"]:
-                gap = entry_map["min_gap"]
-                last = last_posted(keys)
-                if last and now - last < timedelta(minutes=gap):
-                    wait_until = next_window(entry_map["hours"], last + timedelta(minutes=gap))
-                    why = f"cach bai truoc chua du {gap} phut"
+            else:
+                if entry_map["min_gap"]:
+                    gap = entry_map["min_gap"]
+                    last = last_posted(keys)
+                    if last and now - last < timedelta(minutes=gap):
+                        wait_until = next_window(entry_map["hours"], last + timedelta(minutes=gap))
+                        why = f"cach bai truoc chua du {gap} phut"
+                # Doi xung voi fb_personal: neu holder bat fb_personal, Fanpage cung phai giu gian cach toi thieu tu bai Facebook gan nhat
+                if not wait_until and platform == "fanpage" and fb_personal_enabled(holder):
+                    fb_cfg = fb_personal_post.load_fb_personal_config(holder)
+                    last_fb = last_posted(all_fb_keys_for(holder))
+                    min_gap_td = timedelta(hours=float(fb_cfg["min_gap_hours"]))
+                    if last_fb and now - last_fb < min_gap_td:
+                        wait_until = next_window(entry_map["hours"], last_fb + min_gap_td)
+                        why = f"cach bai Facebook (ca nhan/Fanpage) truoc chua du {fb_cfg['min_gap_hours']}h"
             if wait_until:
                 target["next_at"] = wait_until.isoformat(timespec="minutes")
                 target["error"] = why
@@ -1043,7 +1221,7 @@ def process_profile(profile: dict, state: dict, dry: bool, retry: bool = False) 
             log(f"=== {name}: {item.name} -> {t}" + (f" (trinh duyet {holder})" if holder != name else "") + " ===")
             text = caption
             if caps:  # YouTube: dong dau = tieu de, con lai = mo ta (youtube_post.py)
-                text = {"tiktok": caps["tiktok"], "fanpage": caps["facebook"],
+                text = {"tiktok": caps["tiktok"], "fanpage": caps["facebook"], "fb_personal": caps["facebook"],
                         "youtube": caps["youtube_title"] + "\n" + caps["youtube_description"]}[platform]
             # loi moi dung bot tao anh / video AI (link co ma kenh de biet khach den tu dau): data/promo.json bat / tat
             text = post_kit.with_promo(text, platform, keys[0] if keys else "")
@@ -1062,9 +1240,29 @@ def process_profile(profile: dict, state: dict, dry: bool, retry: bool = False) 
             note_upload(code, time.time() - started, name, item, t, holder)
             if code in (0, EXIT_DUPLICATE):
                 target["status"] = "done"
+                url = (
+                    output_value("YOUTUBE_URL:") if code == 0 and platform == "youtube"
+                    else (output_value("FB_PERSONAL_URL:") if code == 0 and platform == "fb_personal" else "")
+                )
                 add_event(name, item, t, "done" if code == 0 else "skipped",
-                          output_value("YOUTUBE_URL:") if code == 0 and platform == "youtube" else "",
-                          caption=text if code == 0 else "", holder=holder)
+                          url, caption=text if code == 0 else "", holder=holder)
+            elif code == EXIT_COOLDOWN:
+                target["next_at"] = (now + timedelta(minutes=60)).isoformat(timespec="minutes")
+                target["error"] = "dang trong cooldown Facebook"
+                log(f"'{name}' {t}: dang trong cooldown Facebook -> hoan toi {target['next_at']}")
+            elif code == EXIT_UNCERTAIN:
+                target["status"] = "done"
+                target["error"] = "uncertain: da bam Dang, can kiem tra tay"
+                log(f"'{name}' {t}: da bam Dang nhung chua xac minh duoc (ma {EXIT_UNCERTAIN}) -> danh dau done, KHONG retry")
+                add_event(name, item, t, "uncertain", "đã bấm Đăng nhưng chưa xác minh được — cần kiểm tra tay",
+                          caption=text, holder=holder)
+            elif code == EXIT_DRYRUN_REQUIRED:
+                why_dr = "chua co dry-run dat gan day cho cau hinh nay"
+                target["next_at"] = (now + timedelta(minutes=60)).isoformat(timespec="minutes")
+                if target.get("error") != why_dr:
+                    target["error"] = why_dr
+                    add_event(name, item, t, "dryrun_required", why_dr, holder=holder)
+                log(f"'{name}' {t}: {why_dr} -> hoan toi {target['next_at']}")
             elif code == EXIT_WRONG_ACCOUNT:
                 target["status"] = "failed"
                 target["error"] = "tai khoan dang nhap khong khop Bang dang bai"

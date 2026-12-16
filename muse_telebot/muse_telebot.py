@@ -11648,16 +11648,50 @@ def stats_collect(profile):
     return snap, ""
 
 
-def send_html(chat_id, text, thread=None):
+def _mask_chat_id(chat_id):
+    s = str(chat_id or "")
+    return (s[:4] + "***" + s[-3:]) if len(s) > 8 else "***"
+
+
+def send_html(chat_id, text, thread=None, fallback_group=True):
+    """Gui tin HTML qua Telegram; neu gap 403/chat-not-found voi admin DM thi ghi log va thu gui sang group_id()."""
+    target = chat_id
+    target_thread = thread
     for part in stats_report.split_message(text):
-        args = dict(message_thread_id=thread, link_preview_options=types.LinkPreviewOptions(is_disabled=True))
+        args = dict(message_thread_id=target_thread, link_preview_options=types.LinkPreviewOptions(is_disabled=True))
         try:
-            bot.send_message(chat_id, part, parse_mode="HTML", **args)
+            bot.send_message(target, part, parse_mode="HTML", **args)
         except ApiTelegramException as e:
+            desc = (e.description or "").lower()
+            if e.error_code == 400 and "can't parse entities" in desc:
+                logger.info(f"Telegram tu choi HTML bao cao ({e}), gui chu thuong")
+                bot.send_message(target, plain(part)[:4000], **args)
+                continue
+            if e.error_code in (400, 403) and any(
+                k in desc for k in ("initiate conversation", "chat not found", "bot was blocked")
+            ):
+                logger.warning(
+                    f"Khong gui duoc Telegram toi {_mask_chat_id(target)} ({e.error_code}: {e.description}). "
+                    "Neu la tin rieng, hay mo chat voi bot va bam /start."
+                )
+                grp = group_id() if fallback_group else None
+                if grp and grp != target:
+                    target = grp
+                    target_thread = None
+                    try:
+                        bot.send_message(target, part, parse_mode="HTML",
+                                         link_preview_options=types.LinkPreviewOptions(is_disabled=True))
+                        logger.info(f"Da gui bao cao du phong sang nhom {_mask_chat_id(target)}")
+                        continue
+                    except ApiTelegramException as e2:
+                        logger.warning(f"Gui du phong sang nhom {_mask_chat_id(target)} that bai: {e2}")
+                return False
             if e.error_code != 400:
-                raise
+                logger.warning(f"Loi gui Telegram toi {_mask_chat_id(target)}: {e}")
+                return False
             logger.info(f"Telegram tu choi HTML bao cao ({e}), gui chu thuong")
-            bot.send_message(chat_id, plain(part)[:4000], **args)
+            bot.send_message(target, plain(part)[:4000], **args)
+    return True
 
 
 def stats_run(chat_id, profiles, slot, thread=None):
@@ -14532,11 +14566,12 @@ def console_guide(problem):
 
 
 def main():
-    ctypes.windll.kernel32.SetConsoleTitleW(TITLE)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    main.mutex = kernel32.CreateMutexW(None, False, "Local\\" + TITLE)
-    if ctypes.get_last_error() == 183:
-        raise SystemExit("Bot dang chay o cua so khac -- thoat")
+    if hasattr(ctypes, "windll"):
+        ctypes.windll.kernel32.SetConsoleTitleW(TITLE)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        main.mutex = kernel32.CreateMutexW(None, False, "Local\\" + TITLE)
+        if ctypes.get_last_error() == 183:
+            raise SystemExit("Bot dang chay o cua so khac -- thoat")
     if not TOKEN:
         console_guide("CHUA CO TOKEN BOT TELEGRAM")
     try:

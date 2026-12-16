@@ -10,7 +10,13 @@ import urllib.request
 from collections.abc import Callable, Iterator
 from typing import Any
 
-from ...core.config import DATA_DIR, LAUNCH_BACKOFF, LAUNCH_FAILURE_LIMIT, LAUNCH_FAILURE_WINDOW
+from ...core.config import (
+    AUTO_RELAUNCH_ON_CRASH,
+    DATA_DIR,
+    LAUNCH_BACKOFF,
+    LAUNCH_FAILURE_LIMIT,
+    LAUNCH_FAILURE_WINDOW,
+)
 from ...core.logging import get_logger
 from ...core.strings import get_string
 from ...models.profile import Profile
@@ -70,6 +76,7 @@ class BrowserLauncher:
         # Monotonic times of recent failed launches, and until when launching is refused.
         self._failures: dict[str, list[float]] = {}
         self._backoff_until: dict[str, float] = {}
+        self._auto_relaunch_times: dict[str, list[float]] = {}
         atexit.register(self.shutdown_all)
 
     @contextlib.contextmanager
@@ -226,7 +233,7 @@ class BrowserLauncher:
 
                 threading.Thread(
                     target=self._monitor_process,
-                    args=(proc, profile.name, log_callback, on_ready, notify_stopped, result),
+                    args=(proc, profile, log_callback, on_ready, notify_stopped, result, on_start, on_stop),
                     daemon=True,
                 ).start()
                 threading.Thread(
@@ -319,16 +326,56 @@ class BrowserLauncher:
             self._controls.pop(profile_name, None)
             return False
 
+    def _maybe_auto_relaunch(
+        self,
+        profile: Profile,
+        reason: str,
+        log_callback: Callable[[str], None],
+        on_start: Callable[[], None] | None,
+        on_ready: Callable[[], None] | None,
+        on_stop: Callable[[], None] | None,
+    ) -> None:
+        if not AUTO_RELAUNCH_ON_CRASH:
+            return
+        now = time.monotonic()
+        with self._lock:
+            recent = [t for t in self._auto_relaunch_times.get(profile.name, []) if now - t < 600]
+            if len(recent) >= 2:
+                logger.warning(
+                    "Skipping auto-relaunch for %s (hit 2 relaunches in 10m; last reason: %s)",
+                    profile.name,
+                    reason,
+                )
+                return
+            recent.append(now)
+            self._auto_relaunch_times[profile.name] = recent
+
+        def _relaunch() -> None:
+            time.sleep(3)
+            if self.is_running(profile.name):
+                return
+            logger.warning("Auto-relaunching profile %s after driver crash (%s)", profile.name, reason)
+            try:
+                self.start_thread(profile, log_callback, on_start=on_start, on_ready=on_ready, on_stop=on_stop)
+            except ProfileBusyError:
+                logger.info("Auto-relaunch skipped for %s: profile is busy", profile.name)
+
+        threading.Thread(target=_relaunch, daemon=True).start()
+
     def _monitor_process(
         self,
         proc: subprocess.Popen,
-        name: str,
+        profile: Profile,
         log_callback: Callable[[str], None],
         on_ready: Callable[[], None] | None,
         notify_stopped: Callable[[], None],
         result: _LaunchResult,
+        on_start: Callable[[], None] | None = None,
+        on_stop: Callable[[], None] | None = None,
     ) -> None:
+        name = profile.name
         ready_notified = False
+        crash_reason: str | None = None
         try:
             if proc.stdout is None:
                 return
@@ -353,9 +400,20 @@ class BrowserLauncher:
                     logger.info("Browser started for profile: %s", name)
                     continue
                 if msg == "BROWSER_CLOSED":
-                    logger.info("Browser close detected for profile: %s", name)
+                    with self._lock:
+                        user_stopped = name not in self._stop_notifiers
+                    if crash_reason and not user_stopped:
+                        logger.warning(
+                            "Browser close detected abnormally (driver crash) for profile %s: %s",
+                            name,
+                            crash_reason,
+                        )
+                    else:
+                        logger.info("Browser close detected for profile: %s", name)
                     notify_stopped()
                     terminate(proc, name, timeout=1)
+                    if crash_reason and not user_stopped:
+                        self._maybe_auto_relaunch(profile, crash_reason, log_callback, on_start, on_ready, on_stop)
                     continue
                 if msg.startswith("LAUNCH_FAILED:") or msg == "LAUNCH_CANCELLED":
                     result.settle(False, msg.removeprefix("LAUNCH_FAILED:").strip())
@@ -364,6 +422,17 @@ class BrowserLauncher:
                     notify_stopped()
                     terminate(proc, name, timeout=1)
                     break
+                if msg.startswith("Playwright driver stopped:"):
+                    crash_reason = msg.removeprefix("Playwright driver stopped:").strip() or "driver stopped"
+                    logger.warning("[%s] %s", name, msg)
+                    log_callback(f"[{name}] {msg}")
+                    continue
+                if any(k in msg for k in ("TypeError:", "Cannot read properties", "Connection closed while reading from the driver")):
+                    if crash_reason is None:
+                        crash_reason = msg[:200]
+                    logger.warning("[%s] driver stderr: %s", name, msg[:400])
+                    log_callback(f"[{name}] {msg[:400]}")
+                    continue
                 if msg.startswith(_NOISY_PREFIXES):
                     logger.debug("[%s] %s", name, msg)
                     continue

@@ -36,6 +36,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import fanpage_jobs
+import fb_safety
 from fanpage_jobs import LOG_DIR
 
 fanpage_jobs.load_env()
@@ -922,6 +923,7 @@ def logged_in() -> bool:
         return False
     if checkpointed():
         log("Facebook dang bat XAC MINH TAI KHOAN (checkpoint) -> mo profile, bam Tiep tuc va xac minh bang tay")
+        fb_safety.set_cooldown(fb.profile, "fanpage checkpoint", fb_safety.cooldown_hours_for(fb.profile))
         return False
     use_personal_account()
     return not ("login" in fb.url() or fb.visible("input[name='pass']", 300))

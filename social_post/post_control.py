@@ -34,12 +34,14 @@ START_BAT = ROOT_DIR / "start_autopost.bat"
 
 VIDEO_EXT = {".mp4", ".mov", ".webm", ".mkv", ".m4v"}
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp"}
-TARGET_LABEL = {"tiktok": "TikTok", "fanpage": "Fanpage", "youtube": "YouTube"}
-TARGET_ORDER = ("tiktok", "fanpage", "youtube")
+TARGET_LABEL = {"tiktok": "TikTok", "fanpage": "Fanpage", "youtube": "YouTube", "fb_personal": "Trang cá nhân Facebook"}
+TARGET_ORDER = ("tiktok", "fanpage", "youtube", "fb_personal")
 
 
 def target_label(target: str, holder: str = "") -> str:
     """Nhan 1 dich: 'tiktok' -> TikTok, 'youtube:Kenh' -> 'YouTube @Kenh (Muse3)' (kenh profile khac giu)."""
+    if target == "fb_personal":
+        return TARGET_LABEL["fb_personal"]
     return post_routes.target_label(target or "", holder)
 
 
@@ -175,6 +177,14 @@ def event_text(ev: dict) -> str:
         where = html.escape(ev.get("holder") or ev.get("profile") or "")
         return (f"❌ {name} → {target} ({who}): tài khoản đang đăng nhập ở {where} không khớp Bảng đăng bài, "
                 f"không đăng.")
+    if res == "uncertain":
+        return (f"⚠️ <b>{name}</b> → {target} ({who}): Bài có thể đã lên, hãy kiểm tra tay, "
+                f"hệ thống không tự đăng lại." + (f"\n<i>{detail}</i>" if detail else ""))
+    if res == "checkpoint":
+        return (f"🛑 <b>{name}</b> → {target} ({who}): phát hiện checkpoint/hạn chế tài khoản, "
+                f"đã tạm dừng toàn bộ tác vụ Facebook." + (f"\n<i>{detail}</i>" if detail else ""))
+    if res == "dryrun_required":
+        return f"⚠️ {name} → {target} ({who}): {detail or 'chưa có dry-run đạt gần đây, tạm hoãn đăng thật.'}"
     return ""
 
 

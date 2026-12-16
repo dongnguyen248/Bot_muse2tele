@@ -72,3 +72,7 @@ WINDOW_SIZE = _window_size(_env("WINDOW_SIZE", ""))
 # Shared secret for the REST API, the web panel and the MCP server. Required
 # whenever the API listens on anything other than the loopback interface.
 API_TOKEN = _env("API_TOKEN", "")
+
+# Automatically relaunch a profile if its Playwright driver crashes abnormally
+# (not stopped by user), rate-limited to avoid infinite restart loops.
+AUTO_RELAUNCH_ON_CRASH = _env("AUTO_RELAUNCH_ON_CRASH", "false").strip().lower() in ("1", "true", "yes")
