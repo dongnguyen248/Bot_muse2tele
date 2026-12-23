@@ -124,7 +124,7 @@ def probe_video_metadata(
     def _safe_float(val: Any) -> float:
         try:
             f = float(val)
-            return f if f >= 0 else 0.0
+            return f if (math.isfinite(f) and f >= 0.0) else 0.0
         except (TypeError, ValueError):
             return 0.0
 
@@ -211,17 +211,27 @@ def validate_video_qa(
     if require_audio and not info.get("has_audio"):
         return False, "qa_missing_audio_stream"
 
-    dur = float(info.get("duration") or 0.0)
-    if not math.isfinite(dur) or dur <= 0.0:
-        return False, f"qa_invalid_duration:{dur}"
+    def _coerce_finite(val: Any) -> float | None:
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            return None
+        return f if math.isfinite(f) else None
+
+    dur = _coerce_finite(info.get("duration") if info.get("duration") is not None else 0.0)
+    if dur is None or dur <= 0.0:
+        return False, f"qa_invalid_duration:{info.get('duration')}"
     if dur < float(min_duration_seconds):
         return False, f"qa_duration_too_short:{dur:.2f}s<{min_duration_seconds}s"
     if dur > float(max_duration_seconds):
         return False, f"qa_duration_too_long:{dur:.2f}s>{max_duration_seconds}s"
 
-    audio_dur = float(info.get("audio_duration") or 0.0)
-    video_dur = float(info.get("video_duration") or dur)
-    if require_audio and audio_dur > 0.0 and video_dur > 0.0:
+    has_audio_dur_field = "audio_duration" in info
+    audio_dur = _coerce_finite(info.get("audio_duration") if info.get("audio_duration") is not None else 0.0)
+    video_dur = _coerce_finite(info.get("video_duration") if info.get("video_duration") is not None else dur)
+    if require_audio and has_audio_dur_field and (audio_dur is None or audio_dur <= 0.0):
+        return False, f"qa_invalid_audio_duration:{info.get('audio_duration')}"
+    if require_audio and audio_dur is not None and audio_dur > 0.0 and video_dur is not None and video_dur > 0.0:
         drift = abs(video_dur - audio_dur)
         if drift > float(max_av_drift_seconds):
             return False, f"qa_av_duration_mismatch:{drift:.2f}s>{max_av_drift_seconds}s"

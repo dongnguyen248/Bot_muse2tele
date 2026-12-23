@@ -639,11 +639,29 @@ class ContentStrategyScheduler:
         - QA fail -> NEVER publishes; triggers bounded regeneration on the SAME daily job
           until `max_qa_attempts` is exhausted, then marks `failed`.
         """
-        qa_ok, qa_note = qa_fn(video_path) if qa_fn else (True, "qa_passed")
+        with self._immediate_tx() as conn:
+            existing = conn.execute("SELECT * FROM content_strategy_jobs WHERE id=?", (job_id,)).fetchone()
+            if not existing:
+                return None
+            if str(existing["status"]) in ("cancelled", "uncertain"):
+                return self._decode_row(existing)
+        if qa_fn is None:
+            from .video_qa import validate_video_qa
+            qa_checker: Callable[[str], tuple[bool, str]] = validate_video_qa
+        else:
+            qa_checker = qa_fn
+        try:
+            qa_ok, qa_note = qa_checker(video_path)
+            qa_ok = bool(qa_ok)
+        except Exception as exc:
+            qa_ok = False
+            qa_note = f"qa_exception:{type(exc).__name__}:{exc}"
         with self._immediate_tx() as conn:
             row = conn.execute("SELECT * FROM content_strategy_jobs WHERE id=?", (job_id,)).fetchone()
             if not row:
                 return None
+            if str(row["status"]) in ("cancelled", "uncertain"):
+                return self._decode_row(row)
             if qa_ok:
                 conn.execute(
                     """UPDATE content_strategy_jobs
