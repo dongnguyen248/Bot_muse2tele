@@ -87,9 +87,20 @@ import topic_trial  # noqa: E402  (thu chu de: Muse tu chon chu de, 5 video / ng
 import channel_plan  # noqa: E402  (ke hoach kenh: Muse doc lap de xuat kenh / chu de, bot theo doi tien do)
 import reference_sources  # noqa: E402  (nguon video tham khao hang ngay tu YouTube/TikTok/Facebook)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from social_manager import SocialOrchestrator  # noqa: E402
-from social_manager.telegram_ui import SOCIAL_COMMANDS, register_telegram_handlers  # noqa: E402
-sm_orch = SocialOrchestrator()
+from social_manager.telegram_ui import SOCIAL_COMMANDS  # noqa: E402
+from social_manager.unified_orchestrator import UnifiedChannelManager  # noqa: E402
+from social_manager.channel_manager_telegram import (  # noqa: E402
+    CHANNEL_MANAGER_COMMANDS,
+    SOURCE_COMMANDS,
+    DailyManagementReportScheduler,
+    load_channel_manager_config,
+    register_channel_manager_handlers,
+)
+_CM_CFG_PATH = Path(__file__).resolve().parent.parent / "social_manager" / "data" / "channel_manager.json"
+cm_config = load_channel_manager_config(_CM_CFG_PATH)
+channel_manager = UnifiedChannelManager()
+sm_orch = channel_manager.social
+daily_mgmt_scheduler: DailyManagementReportScheduler | None = None
 import browser_keeper  # noqa: E402  (tat trinh duyet Muse ranh lau, mo lai khi co viec, khoi dong lai dinh ky)
 import auto_review  # noqa: E402  (tu duyet dang theo chu de / tag khi diem bot dat nguong, /tuduyet)
 import video_names  # noqa: E402  (quy tac dat ten video theo tieu de: chong dang trung, ban sua thay ban cu)
@@ -13806,7 +13817,9 @@ COMMANDS = [
     ("allow_off", "Tắt tự bấm Allow khi Muse xin quyền", "both"),
     ("nguon", "Nguồn video tham khảo hằng ngày (/nguon <link YouTube/TikTok/Facebook>, chay, xoa)", "group"),
     ("nhanvat", "Khóa 1 nhân vật cố định hằng ngày (/nhanvat <mô tả> hoặc reply ảnh)", "group"),
-    *[(n, d, "both") for n, d in SOCIAL_COMMANDS],
+    *[(n, d, "both") for n, d in SOCIAL_COMMANDS if n not in ("daily_report", "analytics")],
+    *[(n, d, "both") for n, d in CHANNEL_MANAGER_COMMANDS],
+    *[(n, d, "both") for n, d in SOURCE_COMMANDS if n != "nguon"],
 ]
 # Khung "What can this bot do?" (chat rieng trong, toi da 512 ky tu) va mo ta ngan o trang thong tin bot (toi da 120).
 BOT_DESCRIPTION = ("Muse2tele nối các tài khoản Muse (muse.ai) với một nhóm Telegram: mỗi profile FoxProfile có một "
@@ -14705,7 +14718,20 @@ def register_handlers():
             return
         enqueue(m, chat, (m.text or m.caption or "").strip())
 
-    register_telegram_handlers(bot, sm_orch, is_admin, types)
+    register_channel_manager_handlers(
+        bot,
+        orch=sm_orch,
+        strategy=channel_manager.strategy,
+        analytics=channel_manager.analytics,
+        is_admin_fn=is_admin,
+        types_mod=types,
+        config=cm_config,
+        source_manager=channel_manager.sources,
+        publishing_manager=channel_manager.publisher,
+        include_social_base=True,
+        register_help_alias=False,
+        register_source_primary=False,  # preserve existing /nguon handler above
+    )
 
     @bot.callback_query_handler(func=lambda c: True)
     @teamed
@@ -14956,10 +14982,32 @@ def main():
     threading.Thread(target=muse_auto.loop,
                      args=(lambda: [c["profile"] for c in mapped_chats()], lambda p, ctx: logger.info(f"Auto Allow ({p}): {ctx[:300]}")),
                      daemon=True).start()
+    global daily_mgmt_scheduler
+    if cm_config.get("daily_report_scheduler_enabled") and cm_config.get("analytics_enabled"):
+        def _send_mgmt_chunk(chunk_html: str) -> bool:
+            adm = admin_id()
+            if not adm:
+                return False
+            return bool(send_html(adm, chunk_html))
+
+        daily_mgmt_scheduler = DailyManagementReportScheduler(
+            channel_manager.analytics,
+            sm_orch,
+            _send_mgmt_chunk,
+            config=cm_config,
+        )
+        if daily_mgmt_scheduler.start():
+            logger.info("DailyManagementReportScheduler started (%s %s).", cm_config.get("report_time"), cm_config.get("timezone"))
+    else:
+        logger.info("DailyManagementReportScheduler disabled (flag=False).")
     if not admin_id():
         print(f"\n>>> Mo Telegram, tim @{me.username} va gui /start de bat dau cau hinh. <<<\n")
     logger.info(f"Bot @{me.username} da chay.")
-    bot.infinity_polling(timeout=30, long_polling_timeout=30)
+    try:
+        bot.infinity_polling(timeout=30, long_polling_timeout=30)
+    finally:
+        if daily_mgmt_scheduler is not None:
+            daily_mgmt_scheduler.stop(timeout=5.0)
 
 
 if __name__ == "__main__":
