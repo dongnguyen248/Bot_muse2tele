@@ -1,0 +1,9 @@
+{
+  "content_strategy_enabled": false,
+  "video_automation_enabled": false,
+  "analytics_enabled": false,
+  "daily_report_scheduler_enabled": false,
+  "timezone": "Asia/Ho_Chi_Minh",
+  "report_time": "20:00",
+  "poll_interval_seconds": 30
+}
