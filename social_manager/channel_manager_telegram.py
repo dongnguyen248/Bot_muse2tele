@@ -20,6 +20,7 @@ import html
 import json
 import threading
 import time
+import weakref
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -65,10 +66,21 @@ CHANNEL_MANAGER_COMMANDS: list[tuple[str, str]] = [
 ]
 
 
+_REG_LOCK = threading.Lock()
+_BOT_REGISTERED_CMDS: "weakref.WeakKeyDictionary[Any, set[str]]" = weakref.WeakKeyDictionary()
+_BOT_SOCIAL_REGISTERED: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+
+def _strict_bool(value: Any) -> bool:
+    """Strict boolean validation: rejects strings like 'false' or ints; fails closed to False."""
+    return value is True
+
+
 def load_channel_manager_config(path: Path | str | None = None) -> dict[str, Any]:
     """
     Loads independent feature flags. Missing/corrupt config safely returns all `False`.
     Never silently enables one flag when another is enabled.
+    Boolean fields require actual JSON booleans (strings/ints fail closed to `False`).
     """
     cfg = dict(CHANNEL_MANAGER_DEFAULT_CONFIG)
     if not path:
@@ -88,14 +100,24 @@ def load_channel_manager_config(path: Path | str | None = None) -> dict[str, Any
         "analytics_enabled",
         "daily_report_scheduler_enabled",
     ):
-        cfg[key] = bool(raw.get(key, False))
+        cfg[key] = _strict_bool(raw.get(key, False))
     if raw.get("timezone"):
-        ZoneInfo(str(raw["timezone"]))  # validate timezone
-        cfg["timezone"] = str(raw["timezone"])
+        try:
+            ZoneInfo(str(raw["timezone"]))
+            cfg["timezone"] = str(raw["timezone"])
+        except Exception:
+            pass
     if raw.get("report_time"):
-        cfg["report_time"] = str(raw["report_time"])
+        try:
+            _parse_hhmm(str(raw["report_time"]))
+            cfg["report_time"] = str(raw["report_time"])
+        except ValueError:
+            pass
     if raw.get("poll_interval_seconds") is not None:
-        cfg["poll_interval_seconds"] = max(5, int(raw["poll_interval_seconds"]))
+        try:
+            cfg["poll_interval_seconds"] = max(5, int(raw["poll_interval_seconds"]))
+        except (TypeError, ValueError):
+            pass
     return cfg
 
 
@@ -146,69 +168,130 @@ class DailyManagementReportScheduler:
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def _delivery_log(self) -> dict[str, Any]:
-        raw = self.orch.store.get_setting(DELIVERY_SETTING_KEY, {})
-        return raw if isinstance(raw, dict) else {}
+    def _current_time(self, now: datetime | None = None) -> datetime:
+        tz_name = str(self.config.get("timezone") or DEFAULT_TZ)
+        tz = ZoneInfo(tz_name)
+        if now is None:
+            return datetime.now(tz)
+        if now.tzinfo is None:
+            return now.replace(tzinfo=tz)
+        return now.astimezone(tz)
 
-    def _save_delivery(self, report_key: str, entry: dict[str, Any]) -> None:
-        log = self._delivery_log()
-        log[report_key] = entry
-        self.orch.store.set_setting(DELIVERY_SETTING_KEY, log)
+    def make_report_key(self, now: datetime | None = None) -> tuple[str, str, str]:
+        tz_name = str(self.config.get("timezone") or DEFAULT_TZ)
+        cur = self._current_time(now)
+        report_date = cur.strftime("%Y-%m-%d")
+        return f"daily_mgmt:{report_date}:{tz_name}", report_date, tz_name
 
     def run_once(self, now: datetime | None = None, *, force: bool = False) -> dict[str, Any]:
         """
-        Checks schedule and delivers today's Daily Channel Management Report at most once.
-        Safe to call repeatedly and across restarts.
+        Atomically claims and delivers today's Daily Channel Management Report at most once.
+
+        Delivery state machine (fail-closed):
+        - `sending`: claim committed before first network call; NEVER auto-retried.
+        - `sent`: all chunks confirmed sent; NEVER auto-retried.
+        - `partial_failed`: >=1 chunk confirmed sent, later chunk confirmed rejected; NEVER auto-retried.
+        - `uncertain`: Telegram exception (ambiguous outcome); NEVER auto-retried.
+        - `failed`: confirmed rejection before any chunk was accepted; requires owner review before retry.
+
+        Crash-window note:
+        Telegram Bot API has no client-side idempotency key for standard messages. If a process
+        crashes after Telegram accepts a chunk but before SQLite commits progress, the row remains
+        `sending` and requires manual owner inspection rather than automatic retry.
         """
         if not force and not self.is_enabled():
             return {"status": "disabled", "sent": False}
-        tz_name = str(self.config.get("timezone") or DEFAULT_TZ)
-        tz = ZoneInfo(tz_name)
-        cur = now.astimezone(tz) if (now and now.tzinfo) else (now.replace(tzinfo=tz) if now else datetime.now(tz))
+        cur = self._current_time(now)
         hh, mm = _parse_hhmm(str(self.config.get("report_time") or DEFAULT_REPORT_TIME))
         if not force and (cur.hour, cur.minute) < (hh, mm):
             return {"status": "not_due", "sent": False}
 
-        report_date = cur.strftime("%Y-%m-%d")
-        report_key = f"daily_mgmt:{report_date}:{tz_name}"
-        existing = self._delivery_log().get(report_key)
-        if isinstance(existing, dict) and existing.get("status") == "sent":
-            return {"status": "already_sent", "sent": False, "report_key": report_key}
+        report_key, report_date, tz_name = self.make_report_key(cur)
+        now_str = cur.isoformat(timespec="seconds")
 
-        try:
-            rep, _created = self.analytics.build_daily_report(report_date=report_date, now=cur)
-            chunks = split_html_message(rep["report_html"])
-            ok = True
-            for chunk in chunks:
-                if not self.send_html_fn(chunk):
-                    ok = False
-                    break
-            status = "sent" if ok else "failed"
-            entry = {
-                "report_key": report_key,
-                "report_date": report_date,
-                "timezone": tz_name,
-                "status": status,
-                "chunks": len(chunks),
-                "updated_at": cur.isoformat(timespec="seconds"),
-                "error": "" if ok else "send_html_fn returned False",
+        # Fast-path read before building report (does NOT claim yet)
+        existing = self.orch.store.get_daily_report_delivery(report_key)
+        if existing:
+            return {
+                **existing,
+                "status": f"already_{existing['status']}" if existing["status"] == "sent" else existing["status"],
+                "blocked": True,
+                "sent": False,
             }
-            self._save_delivery(report_key, entry)
-            return {**entry, "sent": ok}
-        except Exception as exc:
-            entry = {
-                "report_key": report_key,
-                "report_date": report_date,
-                "timezone": tz_name,
-                "status": "failed",
-                "updated_at": cur.isoformat(timespec="seconds"),
-                "error": str(exc)[:300],
+
+        rep, _created = self.analytics.build_daily_report(report_date=report_date, now=cur)
+        chunks = split_html_message(rep["report_html"])
+        total_chunks = len(chunks)
+
+        # Atomic claim (BEGIN IMMEDIATE, committed BEFORE any Telegram network call)
+        claimed, rec = self.orch.store.claim_daily_report_delivery(
+            report_key=report_key,
+            total_chunks=total_chunks,
+            now_iso_str=now_str,
+        )
+        if not claimed:
+            return {
+                **rec,
+                "status": f"already_{rec['status']}" if rec["status"] == "sent" else rec["status"],
+                "blocked": True,
+                "sent": False,
             }
-            self._save_delivery(report_key, entry)
-            return {**entry, "sent": False}
+
+        chunks_sent = 0
+        for chunk in chunks:
+            try:
+                ok = bool(self.send_html_fn(chunk))
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"[:400]
+                final = self.orch.store.update_daily_report_progress(
+                    report_key,
+                    chunks_sent=chunks_sent,
+                    total_chunks=total_chunks,
+                    status="uncertain",
+                    error=err_msg,
+                    now_iso_str=self._current_time().isoformat(timespec="seconds"),
+                )
+                return {**(final or rec), "sent": False}
+
+            if not ok:
+                fail_status = "partial_failed" if chunks_sent > 0 else "failed"
+                final = self.orch.store.update_daily_report_progress(
+                    report_key,
+                    chunks_sent=chunks_sent,
+                    total_chunks=total_chunks,
+                    status=fail_status,
+                    error=f"send_html_fn returned False on chunk {chunks_sent + 1}/{total_chunks}",
+                    now_iso_str=self._current_time().isoformat(timespec="seconds"),
+                )
+                return {**(final or rec), "sent": False}
+
+            chunks_sent += 1
+            step_status = "sent" if chunks_sent >= total_chunks else "sending"
+            rec = self.orch.store.update_daily_report_progress(
+                report_key,
+                chunks_sent=chunks_sent,
+                total_chunks=total_chunks,
+                status=step_status,
+                now_iso_str=self._current_time().isoformat(timespec="seconds"),
+            ) or rec
+
+        # Edge case: 0 chunks
+        if total_chunks == 0:
+            rec = self.orch.store.update_daily_report_progress(
+                report_key,
+                chunks_sent=0,
+                total_chunks=0,
+                status="sent",
+                now_iso_str=self._current_time().isoformat(timespec="seconds"),
+            ) or rec
+
+        return {**rec, "sent": rec.get("status") == "sent"}
 
     def start(self) -> bool:
-        """Starts the background scheduler thread at most once. Returns False if disabled or already started."""
+        """
+        One-shot lifecycle: starts the daemon background scheduler thread at most once per instance.
+        Returns False if disabled, already started, or previously stopped.
+        """
         with self._lock:
             if not self.is_enabled():
                 return False
@@ -256,8 +339,12 @@ def register_channel_manager_handlers(
     if config:
         cfg.update(config)
 
-    if include_social_base:
-        register_telegram_handlers(bot, orch, is_admin_fn, types_mod, include_analytics_legacy=False)
+    with _REG_LOCK:
+        done_cmds = _BOT_REGISTERED_CMDS.setdefault(bot, set())
+
+        if include_social_base and bot not in _BOT_SOCIAL_REGISTERED:
+            register_telegram_handlers(bot, orch, is_admin_fn, types_mod, include_analytics_legacy=False)
+            _BOT_SOCIAL_REGISTERED.add(bot)
 
     registered: list[str] = []
 
@@ -271,8 +358,20 @@ def register_channel_manager_handlers(
         return (m.text or "").partition(" ")[2].strip()
 
     def _cmd(names: list[str]):
-        registered.extend(names)
-        return bot.message_handler(commands=names)
+        """Registers only command names not already registered on this bot instance (partial-failure safe)."""
+        with _REG_LOCK:
+            pending = [n for n in names if n not in done_cmds]
+
+        def deco(fn: Callable[[Any], Any]):
+            if not pending:
+                return fn
+            wrapped = bot.message_handler(commands=pending)(fn)
+            with _REG_LOCK:
+                done_cmds.update(pending)
+            registered.extend(pending)
+            return wrapped
+
+        return deco
 
     # ---------- Overview ----------
 
