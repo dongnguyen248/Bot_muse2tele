@@ -90,6 +90,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from social_manager.telegram_ui import SOCIAL_COMMANDS  # noqa: E402
 from social_manager.unified_orchestrator import StageDOrchestratorLoop, UnifiedChannelManager  # noqa: E402
 from social_manager.muse_dispatch import MuseDispatchAdapter  # noqa: E402
+from social_manager.canary_guard import CanaryGuard  # noqa: E402
+from social_manager.publishing_manager import FoxProfilePublishingCallback, FoxProfileSubprocessExecutor  # noqa: E402
 from social_manager.channel_manager_telegram import (  # noqa: E402
     CHANNEL_MANAGER_COMMANDS,
     PUBLISHING_COMMANDS,
@@ -9694,9 +9696,6 @@ def engage_command(m):
         if not followers:
             bot.reply_to(m, "Chưa có profile nào để vào tương tác." + (
                 " (Facebook: chỉ profile có Trang riêng trong Bảng đăng bài mới vào)" if platform == "fanpage" else ""))
-            return
-        actions = engage_jobs.load_config()["actions"]
-        c = engage_jobs.add_campaign(leader, platform, "", followers, actions, url=url, status="text")
         dang_send(m.chat.id, thread, f"🤝 <b>{c['id']}</b>: {len(followers)} profile sẽ vào {engage_actions_text(actions)} "
                                      f"bài {html.escape(url)} — {html.escape(', '.join(followers))}.")
         return
@@ -15059,15 +15058,25 @@ def main():
                 character_files_fn=profile_character_files,
                 relay_fn=lambda c, seen: relay(c, tg_target(c["tg"]), seen),
             )
+            _pub_exec = FoxProfileSubprocessExecutor(
+                acquire_slot_fn=lambda label: net_slot.acquire(label, wait=0),
+                release_slot_fn=lambda slot: net_slot.release(slot),
+            )
+            _pub_cb = FoxProfilePublishingCallback(executor=_pub_exec)
+            _canary_guard = CanaryGuard() if cm_config.get("canary_mode") else None
+            _canary_id = str(cm_config.get("canary_id") or "") if _canary_guard is not None else ""
             _sd_loop = StageDOrchestratorLoop(
                 channel_manager,
                 _resolve_cm_profile(),
                 config=cm_config,
                 dispatch_fn=_muse_adapter,
+                publish_fn=_pub_cb,
+                canary_guard=_canary_guard,
+                canary_id=_canary_id,
             )
             if _sd_loop.start():
                 stage_d_loop = _sd_loop
-                logger.info("StageDOrchestratorLoop started (profile=%s).", _sd_loop.profile)
+                logger.info("StageDOrchestratorLoop started (profile=%s, canary_id=%s).", _sd_loop.profile, _canary_id or "none")
         except Exception:
             stage_d_loop = None
             logger.exception("StageDOrchestratorLoop failed to start; continuing bot polling.")

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -275,8 +276,14 @@ class FoxProfileSubprocessExecutor:
                 text=True,
                 timeout=self.timeout,
             )
-            tail = str(getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "")
-            return classify_exit_code(int(proc.returncode), tail)
+            stdout_txt = str(getattr(proc, "stdout", "") or "")
+            stderr_txt = str(getattr(proc, "stderr", "") or "")
+            combined = (stdout_txt + ("\n" + stderr_txt if stderr_txt else "")).strip()
+            tail = combined[-1000:] if combined else ""
+            res = classify_exit_code(int(proc.returncode), tail)
+            if combined:
+                res["output"] = combined[-4000:]
+            return res
         except subprocess.TimeoutExpired:
             return {"ok": False, "status": "uncertain", "error": f"subprocess_timeout_{self.timeout}s"}
         except Exception as exc:
@@ -284,6 +291,87 @@ class FoxProfileSubprocessExecutor:
         finally:
             if slot is not None and self.release_slot_fn is not None:
                 self.release_slot_fn(slot)
+
+
+_PUBLISHED_URL_RE = re.compile(r"https?://(?:youtu\.be/|www\.youtube\.com/[^\s\"']+|youtube\.com/[^\s\"']+|www\.tiktok\.com/[^\s\"']+|www\.facebook\.com/[^\s\"']+|fb\.watch/[^\s\"']+)[^\s\"']*", re.IGNORECASE)
+
+
+def extract_published_url(output_text: str) -> str:
+    """Extracts the last verifiable published URL emitted by a platform executor, if any."""
+    matches = _PUBLISHED_URL_RE.findall(str(output_text or ""))
+    return matches[-1].rstrip(".,;)") if matches else ""
+
+
+class FoxProfilePublishingCallback:
+    """
+    Production `publish_fn` adapter connecting `PublishingManager` to the existing
+    `FoxProfileSubprocessExecutor` using `social_post/data/post_map.json` account mappings.
+
+    Never modifies cookies, credentials, or browser profiles.
+    """
+
+    def __init__(
+        self,
+        *,
+        executor: FoxProfileSubprocessExecutor | None = None,
+        post_map_path: Path | str | None = None,
+        plans_dir: Path | str | None = None,
+    ) -> None:
+        base = Path(__file__).resolve().parent.parent / "social_post" / "data"
+        self.executor = executor or FoxProfileSubprocessExecutor()
+        self.post_map_path = Path(post_map_path) if post_map_path else (base / "post_map.json")
+        self.plans_dir = Path(plans_dir) if plans_dir else (base / "jobs")
+
+    def _load_profile_map(self, profile: str) -> dict[str, Any]:
+        if not self.post_map_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self.post_map_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        profiles = raw.get("profiles") if isinstance(raw, dict) else {}
+        entry = (profiles or {}).get(profile) if isinstance(profiles, dict) else {}
+        return dict(entry) if isinstance(entry, dict) else {}
+
+    def __call__(self, job: dict[str, Any]) -> dict[str, Any]:
+        plat = _norm_platform(job.get("platform") or "")
+        profile = str(job.get("profile") or "").strip()
+        video_path = str(job.get("video_path") or "").strip()
+        content_id = str(job.get("content_id") or "job").strip()
+        pm = self._load_profile_map(profile)
+        kwargs: dict[str, Any] = {}
+
+        if plat == "fanpage":
+            fanpages = pm.get("fanpages") or []
+            if not fanpages or not isinstance(fanpages[0], dict) or not fanpages[0].get("name"):
+                return {"ok": False, "status": "failed", "error": f"missing_fanpage_mapping_for_{profile}"}
+            if not video_path:
+                return {"ok": False, "status": "failed", "error": "missing_video_path"}
+            page_name = str(fanpages[0]["name"])
+            safe_cid = re.sub(r"[^A-Za-z0-9_.-]+", "_", content_id).strip("_") or "job"
+            plan = build_fanpage_plan(page=page_name, video_file=video_path, video_caption=str(job.get("caption") or ""))
+            plan_path = write_fanpage_plan(plan, self.plans_dir / f"cm_{safe_cid}_fanpage.json")
+            kwargs["plan_path"] = str(plan_path)
+            kwargs["only_pages"] = [page_name]
+        elif plat == "tiktok":
+            acct = str(pm.get("tiktok") or "").strip()
+            if not acct:
+                return {"ok": False, "status": "failed", "error": f"missing_tiktok_mapping_for_{profile}"}
+            kwargs["expect_account"] = acct
+        elif plat == "youtube":
+            chan = str(pm.get("youtube") or "").strip()
+            if not chan:
+                return {"ok": False, "status": "failed", "error": f"missing_youtube_mapping_for_{profile}"}
+            kwargs["expect_channel"] = chan
+        else:
+            return {"ok": False, "status": "failed", "error": f"unsupported_platform_{plat}"}
+
+        res = self.executor(job, **kwargs)
+        if res.get("ok") and not res.get("url"):
+            extracted = extract_published_url(res.get("output") or res.get("error") or "")
+            if extracted:
+                res["url"] = extracted
+        return res
 
 
 class PublishingManager:
