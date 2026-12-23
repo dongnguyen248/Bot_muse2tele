@@ -145,9 +145,11 @@ def test_h2_fanpage_plan_cli_args_and_subprocess_executor(tmp_path: Path):
     res_to = ex_to({"platform": "youtube", "profile": "P", "video_path": "/v/a.mp4"})
     assert res_to["status"] == "uncertain" and events == [("rel", "tok")]
 
-    # Nonzero exit -> failed
-    ex_fail = FoxProfileSubprocessExecutor(tmp_path, run_fn=lambda *_a, **_k: SimpleNamespace(returncode=1, stdout="", stderr="boom"))
-    assert ex_fail({"platform": "tiktok", "profile": "P", "video_path": "/v/a.mp4"})["status"] == "failed"
+    # Known pre-submit exit code -> failed; ambiguous exit 1 -> uncertain (R2-M1)
+    ex_pre = FoxProfileSubprocessExecutor(tmp_path, run_fn=lambda *_a, **_k: SimpleNamespace(returncode=2, stdout="", stderr="missing"))
+    assert ex_pre({"platform": "tiktok", "profile": "P", "video_path": "/v/a.mp4"})["status"] == "failed"
+    ex_amb = FoxProfileSubprocessExecutor(tmp_path, run_fn=lambda *_a, **_k: SimpleNamespace(returncode=1, stdout="", stderr="boom"))
+    assert ex_amb({"platform": "tiktok", "profile": "P", "video_path": "/v/a.mp4"})["status"] == "uncertain"
 
 
 # ---------------- PR6-M1 & M2: SSRF, IPv4-mapped IPv6 & Short URLs ----------------

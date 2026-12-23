@@ -38,6 +38,27 @@ DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "social_manager.db"
 PUBLISH_JOB_STATUSES = ("pending", "publishing", "published", "failed", "uncertain", "cancelled")
 SUPPORTED_PLATFORMS = ("fanpage", "tiktok", "youtube")
 
+# Verified pre-submit failure exit codes from social_post/{fox_common,fb_safety,tiktok_post,youtube_post}.py:
+#   2 = EXIT_NO_FILE, 3 = EXIT_NOT_LOGGED_IN, 4 = EXIT_WRONG_PAGE,
+#   5 = EXIT_FOX_UNAVAILABLE, 6 = EXIT_WRONG_ACCOUNT / EXIT_COOLDOWN,
+#   7 = EXIT_DAILY_LIMIT (YouTube), 10 = EXIT_DRYRUN_REQUIRED.
+# Exit code 8 (EXIT_UNCERTAIN), 1 (EXIT_ERROR), and ANY unknown nonzero code are
+# classified as `uncertain` so an ambiguous post-submit failure is never blindly retried (R2-M1).
+PRE_SUBMIT_FAILURE_CODES = frozenset({2, 3, 4, 5, 6, 7, 10})
+EXIT_UNCERTAIN_CODE = 8
+
+
+def classify_exit_code(returncode: int, output_tail: str = "") -> dict[str, Any]:
+    """Fail-closed subprocess exit code classifier (R2-M1)."""
+    tail = str(output_tail or "")[-300:]
+    if returncode == 0:
+        return {"ok": True, "status": "published", "error": ""}
+    if returncode == EXIT_UNCERTAIN_CODE:
+        return {"ok": False, "status": "uncertain", "error": f"exit_8_uncertain: {tail}"}
+    if returncode in PRE_SUBMIT_FAILURE_CODES:
+        return {"ok": False, "status": "failed", "error": f"pre_submit_exit_{returncode}: {tail}"}
+    return {"ok": False, "status": "uncertain", "error": f"ambiguous_exit_{returncode}: {tail}"}
+
 PLATFORM_ADAPTER_INFO: dict[str, dict[str, str]] = {
     "fanpage": {
         "script": "social_post/fanpage_post.py",
@@ -254,10 +275,8 @@ class FoxProfileSubprocessExecutor:
                 text=True,
                 timeout=self.timeout,
             )
-            if proc.returncode == 0:
-                return {"ok": True, "status": "published", "error": ""}
-            stderr_tail = str(getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "")[-300:]
-            return {"ok": False, "status": "failed", "error": f"exit_{proc.returncode}: {stderr_tail}"}
+            tail = str(getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "")
+            return classify_exit_code(int(proc.returncode), tail)
         except subprocess.TimeoutExpired:
             return {"ok": False, "status": "uncertain", "error": f"subprocess_timeout_{self.timeout}s"}
         except Exception as exc:

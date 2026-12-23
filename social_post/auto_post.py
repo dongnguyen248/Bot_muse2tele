@@ -1266,6 +1266,13 @@ def process_profile(profile: dict, state: dict, dry: bool, retry: bool = False) 
                 log(f"'{name}' {t}: kenh mang van ban sau {SLOT_WAIT_SEC}s -> hen {target['next_at']}")
                 save_state(state)
                 break
+            lease_id = ""
+            if not dry:
+                lease_id = _acquire_legacy_upload_lease(f"{name}/{item.name} -> {t}")
+                if not lease_id:
+                    net_slot.release(CURRENT_SLOT)
+                    CURRENT_SLOT = ""
+                    return
             log(f"=== {name}: {item.name} -> {t}" + (f" (trinh duyet {holder})" if holder != name else "") + " ===")
             text = caption
             if caps:  # YouTube: dong dau = tieu de, con lai = mo ta (youtube_post.py)
@@ -1281,6 +1288,8 @@ def process_profile(profile: dict, state: dict, dry: bool, retry: bool = False) 
             try:
                 code = POSTERS[platform](name, holder, dest["keys"], item, text, dry, "" if t == platform else t)
             finally:
+                if lease_id:
+                    _release_legacy_upload_lease(lease_id)
                 if CURRENT_SLOT != "dry":
                     net_slot.release(CURRENT_SLOT)
                 CURRENT_SLOT = ""
@@ -1370,6 +1379,83 @@ def process_profile(profile: dict, state: dict, dry: bool, retry: bool = False) 
 
 
 SOCIAL_MANAGER_DB = BASE_DIR.parent / "social_manager" / "data" / "social_manager.db"
+
+
+def _acquire_legacy_upload_lease(detail: str, db_path: Path | None = None) -> str:
+    """
+    Atomically verifies `orchestrator_owner == 'legacy'` AND registers an active lease row
+    inside ONE SQLite `BEGIN IMMEDIATE` transaction (R2-H1).
+    Returns `lease_id` if allowed, or `""` if ownership switched / DB corrupt (fail-closed).
+    """
+    p = db_path if db_path is not None else SOCIAL_MANAGER_DB
+    if not p.is_file():
+        return "no_db_legacy"
+    import sqlite3
+    import uuid
+    lease_id = f"legacy:{os.getpid()}:{uuid.uuid4().hex[:12]}"
+    conn = None
+    try:
+        conn = sqlite3.connect(str(p), timeout=15.0, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout=15000;")
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("BEGIN IMMEDIATE;")
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'"
+        ).fetchone()
+        if has_tbl:
+            row = conn.execute("SELECT value FROM settings WHERE key='orchestrator_owner'").fetchone()
+            if row:
+                val = str(json.loads(row[0]) or "").strip().lower()
+                if val != "legacy":
+                    conn.execute("ROLLBACK;")
+                    log(f"orchestrator_owner='{val}' -> chan upload legacy ({detail})")
+                    return ""
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS orchestrator_leases (
+                   lease_id TEXT PRIMARY KEY,
+                   owner TEXT NOT NULL,
+                   detail TEXT NOT NULL DEFAULT '',
+                   acquired_at TEXT NOT NULL
+               )"""
+        )
+        conn.execute(
+            "INSERT INTO orchestrator_leases(lease_id, owner, detail, acquired_at) VALUES(?, 'legacy', ?, ?)",
+            (lease_id, detail[:200], datetime.now().isoformat(timespec="seconds")),
+        )
+        conn.execute("COMMIT;")
+        return lease_id
+    except Exception as e:
+        if conn is not None:
+            try:
+                conn.execute("ROLLBACK;")
+            except Exception:
+                pass
+        log(f"CANH BAO: khong lay duoc lease legacy ({e}) -> fail-closed")
+        return ""
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _release_legacy_upload_lease(lease_id: str, db_path: Path | None = None) -> None:
+    if not lease_id or lease_id == "no_db_legacy":
+        return
+    p = db_path if db_path is not None else SOCIAL_MANAGER_DB
+    if not p.is_file():
+        return
+    import sqlite3
+    conn = None
+    try:
+        conn = sqlite3.connect(str(p), timeout=15.0, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout=15000;")
+        conn.execute("BEGIN IMMEDIATE;")
+        conn.execute("DELETE FROM orchestrator_leases WHERE lease_id=?", (lease_id,))
+        conn.execute("COMMIT;")
+    except Exception as e:
+        log(f"CANH BAO: khong xoa duoc lease legacy {lease_id}: {e}")
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _legacy_owns_scheduler(db_path: Path | None = None) -> bool:
