@@ -262,17 +262,19 @@ def browser_busy(profile: str) -> bool:
     return True
 
 
-def write_status(current: str = "") -> None:
+def write_status(current: str = "", *, standby: bool = False) -> None:
     if DRY_RUN:
         return
     extra = {}
+    if standby:
+        extra["mode"] = "standby"
     if NET["pause_until"] > time.time():  # dang nghi vi mang nghen ("current" rong: khong co gi dang tai len)
         extra["net_pause_until"] = datetime.fromtimestamp(NET["pause_until"]).isoformat(timespec="minutes")
     try:
         _write_json(STATUS_FILE, {"pid": os.getpid(), "at": datetime.now().isoformat(timespec="seconds"),
                                   "current": current, **extra})
-    except OSError:
-        pass
+    except OSError as exc:
+        log(f"CANH BAO: khong ghi duoc heartbeat auto_post ({exc})")
 
 
 def add_event(profile: str, item: Path, target: str, result: str, detail: str = "", caption: str = "",
@@ -1489,6 +1491,7 @@ def _legacy_owns_scheduler(db_path: Path | None = None) -> bool:
 
 def scan(dry: bool) -> None:
     if not _legacy_owns_scheduler():
+        write_status("", standby=True)
         return
     try:
         profiles = enabled_profiles()
