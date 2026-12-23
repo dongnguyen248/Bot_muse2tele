@@ -143,6 +143,17 @@ CREATE TABLE IF NOT EXISTS audience_faq (
     sample_comment TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS daily_report_deliveries (
+    report_key TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    chunks_sent INTEGER NOT NULL DEFAULT 0,
+    total_chunks INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL DEFAULT '',
+    completed_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    error TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -160,6 +171,8 @@ class SocialStore:
         with self._lock:
             conn = sqlite3.connect(str(self.db_path), timeout=15.0)
             conn.row_factory = sqlite3.Row
+            # Configure busy_timeout BEFORE journal_mode=WAL to match content_strategy & analytics
+            conn.execute("PRAGMA busy_timeout=15000;")
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("PRAGMA foreign_keys=ON;")
             try:
@@ -167,6 +180,28 @@ class SocialStore:
                 conn.commit()
             except Exception:
                 conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    @contextmanager
+    def _immediate_tx(self) -> Iterator[sqlite3.Connection]:
+        """Short RESERVED write transaction for multi-process-safe atomic claims."""
+        with self._lock:
+            conn = sqlite3.connect(str(self.db_path), timeout=20.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                yield conn
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
                 raise
             finally:
                 conn.close()
@@ -596,3 +631,82 @@ class SocialStore:
         with self._conn() as conn:
             rows = conn.execute("SELECT * FROM audience_faq ORDER BY count DESC, id DESC LIMIT ?", (limit,)).fetchall()
         return [dict(r) for r in rows]
+
+    # ---------- daily report deliveries (PR5 atomic claim & chunk tracking) ----------
+
+    def get_daily_report_delivery(self, report_key: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM daily_report_deliveries WHERE report_key = ?",
+                (report_key,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def claim_daily_report_delivery(
+        self,
+        report_key: str,
+        total_chunks: int,
+        now_iso_str: str = "",
+    ) -> tuple[bool, dict[str, Any]]:
+        """
+        Atomically claims `report_key` with `status='sending'` using `BEGIN IMMEDIATE`.
+        Returns `(claimed, record)`. Never overwrites any existing delivery record.
+        The transaction is committed immediately BEFORE any Telegram network call.
+        """
+        ts = now_iso_str or now_iso()
+        with self._immediate_tx() as conn:
+            cur = conn.execute(
+                """INSERT OR IGNORE INTO daily_report_deliveries(
+                       report_key, status, chunks_sent, total_chunks, started_at, completed_at, updated_at, error
+                   ) VALUES(?, 'sending', 0, ?, ?, '', ?, '')""",
+                (report_key, max(0, int(total_chunks)), ts, ts),
+            )
+            claimed = cur.rowcount == 1
+            row = conn.execute(
+                "SELECT * FROM daily_report_deliveries WHERE report_key = ?",
+                (report_key,),
+            ).fetchone()
+        return claimed, dict(row)
+
+    def update_daily_report_progress(
+        self,
+        report_key: str,
+        *,
+        chunks_sent: int,
+        total_chunks: int,
+        status: str,
+        error: str = "",
+        now_iso_str: str = "",
+    ) -> dict[str, Any] | None:
+        """
+        Conditionally updates progress ONLY while `status = 'sending'` so a competing
+        scheduler or unrelated transition can never overwrite completed/failed state.
+        """
+        ts = now_iso_str or now_iso()
+        completed_at = ts if status == "sent" else ""
+        with self._immediate_tx() as conn:
+            conn.execute(
+                """UPDATE daily_report_deliveries
+                   SET chunks_sent = ?,
+                       total_chunks = ?,
+                       status = ?,
+                       completed_at = CASE WHEN ? != '' THEN ? ELSE completed_at END,
+                       updated_at = ?,
+                       error = ?
+                   WHERE report_key = ? AND status = 'sending'""",
+                (
+                    max(0, int(chunks_sent)),
+                    max(0, int(total_chunks)),
+                    status,
+                    completed_at,
+                    completed_at,
+                    ts,
+                    str(error or "")[:500],
+                    report_key,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM daily_report_deliveries WHERE report_key = ?",
+                (report_key,),
+            ).fetchone()
+        return dict(row) if row else None
