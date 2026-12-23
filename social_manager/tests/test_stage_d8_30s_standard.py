@@ -77,7 +77,7 @@ def test_qa_duration_bounds_and_draft_rejection(tmp_path: Path):
     ok_28, _ = validate_video_qa(final, probe_fn=lambda _p: {"duration": 28.0, "has_video": True, "has_audio": True})
     ok_30, note_30 = validate_video_qa(final, probe_fn=lambda _p: {"duration": 30.4, "has_video": True, "has_audio": True})
     ok_32, _ = validate_video_qa(final, probe_fn=lambda _p: {"duration": 32.0, "has_video": True, "has_audio": True})
-    assert ok_28 and ok_30 and ok_32 and "30.4s" in note_30
+    assert ok_28 and ok_30 and ok_32 and "30.40s" in note_30
 
     # Rejected outside 28-32s
     ok_short, note_short = validate_video_qa(final, probe_fn=lambda _p: {"duration": 10.8, "has_video": True, "has_audio": True})
@@ -103,7 +103,7 @@ def test_qa_duration_bounds_and_draft_rejection(tmp_path: Path):
 
     # Decode failure rejected
     ok_err, note_err = validate_video_qa(final, probe_fn=lambda _p: {"error": "ffprobe_exit_1"})
-    assert ok_err is False and "qa_decode_error" in note_err
+    assert ok_err is False and "qa_probe_error" in note_err
 
 
 def test_quota_exhausted_canary_stays_locked_and_no_retry(tmp_path: Path):
