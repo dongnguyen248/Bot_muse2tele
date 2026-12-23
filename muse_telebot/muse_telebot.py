@@ -86,6 +86,7 @@ import queue_watch  # noqa: E402  (canh o hang doi, tu chuyen sang o du phong)
 import topic_trial  # noqa: E402  (thu chu de: Muse tu chon chu de, 5 video / ngay, cham sau 1 ngay)
 import channel_plan  # noqa: E402  (ke hoach kenh: Muse doc lap de xuat kenh / chu de, bot theo doi tien do)
 import reference_sources  # noqa: E402  (nguon video tham khao hang ngay tu YouTube/TikTok/Facebook)
+import start_reply  # noqa: E402  (chia nho tin /start <= 3900 ky tu tranh loi Telegram 400)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from social_manager.telegram_ui import SOCIAL_COMMANDS  # noqa: E402
 from social_manager.unified_orchestrator import StageDOrchestratorLoop, UnifiedChannelManager  # noqa: E402
@@ -14091,7 +14092,12 @@ def register_handlers():
             bot.reply_to(m, "Bot này là bot riêng, bạn không có quyền dùng.")
             return
         bot.send_message(m.chat.id, "⏳ Đang kiểm tra...")
-        bot.send_message(m.chat.id, status_text(), parse_mode="HTML")
+        res = start_reply.send_chunked_html(
+            m.chat.id, status_text(), bot.send_message,
+            limit=3900, parse_mode="HTML", logger_obj=logger,
+        )
+        if not res["ok"]:
+            return
         if khach.config()["enabled"]:
             bot.send_message(m.chat.id, "🛎 Dịch vụ cho người dùng đang " + ("BẬT" if khach_ready() else
                              "TẮT (đội nhận việc chưa ở chế độ PM / chưa gắn nhóm)") + ". Nhắn ở đây (không phải lệnh) "
