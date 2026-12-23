@@ -34,6 +34,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from zoneinfo import ZoneInfo
 
+from social_manager.content_strategy import DEFAULT_TARGET_DURATION_SECONDS
+
 logger = logging.getLogger(__name__)
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "social_manager.db"
@@ -65,11 +67,13 @@ def build_continuation_prompt(
     character_block: str = "",
     original_job_key: str = "",
     original_correlation_id: str = "",
+    target_duration_seconds: int = DEFAULT_TARGET_DURATION_SECONDS,
 ) -> str:
     """
     Builds an explicit continuation prompt (Objective C) for after the owner confirms
     the Muse weekly quota has reset. Never regenerates already-finished scenes from scratch.
     """
+    dur = max(10, int(target_duration_seconds or DEFAULT_TARGET_DURATION_SECONDS))
     scenes_txt = "; ".join(str(s).strip() for s in missing_scenes if str(s).strip())
     parts = [f"[CONTINUATION — resume saved plan for '{theme}']"]
     if original_job_key or original_correlation_id:
@@ -80,7 +84,9 @@ def build_continuation_prompt(
     )
     if scenes_txt:
         parts.append(f"Finish ONLY the remaining missing scenes: {scenes_txt}.")
-    parts.append("Assemble and return the single FINAL vertical video (9:16, ~30s), NOT a draft preview.")
+    parts.append(
+        f"Assemble and return the single FINAL vertical video (9:16, 1080x1920, target ~{dur}s), NOT a draft preview."
+    )
     if character_block.strip():
         parts.append(character_block.strip())
     return "\n\n".join(parts)

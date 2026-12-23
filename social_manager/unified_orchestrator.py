@@ -27,7 +27,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .analytics import AnalyticsService
-from .content_strategy import ContentStrategyScheduler
+from .content_strategy import (
+    DEFAULT_MAX_DURATION_SECONDS,
+    DEFAULT_MIN_DURATION_SECONDS,
+    DEFAULT_TARGET_DURATION_SECONDS,
+    ContentStrategyScheduler,
+)
+from .muse_dispatch import is_draft_media
 from .orchestrator import SocialOrchestrator
 from .publishing_manager import PublishingManager
 from .source_manager import SourceManager
@@ -38,19 +44,61 @@ EPOCH_KEY = "orchestrator_epoch"
 ALLOWED_VIDEO_EXTS = frozenset({".mp4", ".mov", ".mkv", ".webm"})
 
 
+def _probe_video_info(path: Path) -> dict[str, Any] | None:
+    """Runs ffprobe (if installed) to inspect duration, codecs, resolution, and audio presence."""
+    import shutil
+    import subprocess
+
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            shell=False,
+        )
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            return {"error": f"ffprobe_exit_{proc.returncode}"}
+        data = json.loads(proc.stdout)
+        fmt = data.get("format") or {}
+        streams = data.get("streams") or []
+        v_streams = [s for s in streams if s.get("codec_type") == "video"]
+        a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+        dur = float(fmt.get("duration") or (v_streams[0].get("duration") if v_streams else 0) or 0)
+        return {
+            "duration": dur,
+            "has_video": bool(v_streams),
+            "has_audio": bool(a_streams),
+            "width": int((v_streams[0].get("width") if v_streams else 0) or 0),
+            "height": int((v_streams[0].get("height") if v_streams else 0) or 0),
+            "codec": str((v_streams[0].get("codec_name") if v_streams else "") or ""),
+        }
+    except Exception as exc:
+        return {"error": f"ffprobe_error:{type(exc).__name__}"}
+
+
 def validate_video_qa(
     video_path: str | Path,
     *,
     min_bytes: int = 1024,
     allowed_exts: frozenset[str] = ALLOWED_VIDEO_EXTS,
+    min_duration_seconds: float = DEFAULT_MIN_DURATION_SECONDS,
+    max_duration_seconds: float = DEFAULT_MAX_DURATION_SECONDS,
+    require_audio: bool = True,
+    probe_fn: Callable[[Path], dict[str, Any] | None] | None = None,
 ) -> tuple[bool, str]:
-    """Fail-closed pre-publishing video QA gate (Stage D)."""
+    """Fail-closed pre-publishing video QA gate (Stage D / D.8 30s standard)."""
     raw = str(video_path or "").strip()
     if not raw:
         return False, "qa_missing_path"
     p = Path(raw)
     if not p.is_file():
         return False, f"qa_file_not_found:{p.name}"
+    if is_draft_media(p.name):
+        return False, f"qa_draft_not_allowed:{p.name}"
     if p.suffix.lower() not in allowed_exts:
         return False, f"qa_unsupported_ext:{p.suffix}"
     try:
@@ -65,7 +113,24 @@ def validate_video_qa(
                 return False, "qa_unreadable"
     except OSError as exc:
         return False, f"qa_read_error:{exc}"
-    return True, f"qa_ok:{sz}_bytes"
+
+    info = probe_fn(p) if probe_fn is not None else _probe_video_info(p)
+    if info is not None:
+        if info.get("error"):
+            return False, f"qa_decode_error:{info['error']}"
+        if "has_video" in info and not info["has_video"]:
+            return False, "qa_missing_video_stream"
+        if require_audio and not info.get("has_audio"):
+            return False, "qa_missing_audio_stream"
+        dur = float(info.get("duration") or 0)
+        if dur <= 0:
+            return False, f"qa_invalid_duration:{dur}"
+        if dur < float(min_duration_seconds):
+            return False, f"qa_duration_too_short:{dur:.1f}s<{min_duration_seconds}s"
+        if dur > float(max_duration_seconds):
+            return False, f"qa_duration_too_long:{dur:.1f}s>{max_duration_seconds}s"
+        return True, f"qa_ok:{sz}_bytes:{dur:.1f}s"
+    return True, f"qa_ok_no_ffprobe:{sz}_bytes"
 
 LEASE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS orchestrator_leases (
@@ -343,6 +408,14 @@ class StageDOrchestratorLoop:
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    def _default_qa(self, video_path: str | Path) -> tuple[bool, str]:
+        return validate_video_qa(
+            video_path,
+            min_duration_seconds=float(self.config.get("min_duration_seconds") or DEFAULT_MIN_DURATION_SECONDS),
+            max_duration_seconds=float(self.config.get("max_duration_seconds") or DEFAULT_MAX_DURATION_SECONDS),
+            require_audio=bool(self.config.get("require_audio", True)),
+        )
+
     def tick(self, now: datetime | None = None) -> dict[str, Any]:
         if self.manager.get_owner() != "channel_manager":
             return {"status": "blocked_not_owner", "ran": False}
@@ -369,7 +442,7 @@ class StageDOrchestratorLoop:
                     self.profile,
                     now=now,
                     dispatch_fn=self._guarded_dispatch if self.canary_guard is not None and self.dispatch_fn is not None else self.dispatch_fn,
-                    qa_fn=validate_video_qa,
+                    qa_fn=self._default_qa,
                     publish_fn=self.publish_fn,
                 )
             except Exception as exc:
@@ -411,7 +484,7 @@ class StageDOrchestratorLoop:
         qa_fn: Callable[[str], tuple[bool, str]] | None = None,
     ) -> dict[str, Any]:
         """Connects finished video -> QA gate -> per-platform publishing -> canary terminal lock."""
-        qa_checker = qa_fn or validate_video_qa
+        qa_checker = qa_fn or self._default_qa
         try:
             job = self.manager.strategy.record_generation_result(job_id, video_path=video_path, qa_fn=qa_checker)
             if not job:

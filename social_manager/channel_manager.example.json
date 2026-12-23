@@ -5,5 +5,8 @@
   "daily_report_scheduler_enabled": false,
   "timezone": "Asia/Ho_Chi_Minh",
   "report_time": "20:00",
-  "poll_interval_seconds": 30
+  "poll_interval_seconds": 30,
+  "target_duration_seconds": 30,
+  "min_duration_seconds": 28,
+  "max_duration_seconds": 32
 }

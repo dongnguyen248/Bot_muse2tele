@@ -36,7 +36,10 @@ def test_stage_d_video_qa_gates(tmp_path: Path):
 
     good = tmp_path / "good.mp4"
     good.write_bytes(b"\x00\x00\x00\x00ftyp" + b"a" * 2048)
-    ok, why = validate_video_qa(good)
+    ok, why = validate_video_qa(
+        good,
+        probe_fn=lambda _p: {"duration": 30.0, "has_video": True, "has_audio": True},
+    )
     assert ok is True and "qa_ok" in why
 
 
