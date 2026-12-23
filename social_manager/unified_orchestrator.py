@@ -302,6 +302,7 @@ class StageDOrchestratorLoop:
         publish_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         canary_guard: Any | None = None,
         canary_id: str = "",
+        expected_epoch: int | None = None,
     ) -> None:
         self.manager = manager
         self.profile = profile
@@ -311,6 +312,7 @@ class StageDOrchestratorLoop:
         self.publish_fn = publish_fn
         self.canary_guard = canary_guard
         self.canary_id = str(canary_id or "").strip()
+        self.expected_epoch = int(expected_epoch) if expected_epoch is not None else None
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -387,6 +389,58 @@ class StageDOrchestratorLoop:
         assert self.dispatch_fn is not None
         return bool(self.dispatch_fn(job))
 
+    def _check_authorization(self, job_key: str = "", *, epoch_override: int | None = None) -> tuple[bool, str, int]:
+        """Single-snapshot atomic owner, epoch, and canary guard authorization check (Stage D.11)."""
+        db_path = getattr(self.manager, "db_path", None) or getattr(getattr(self.manager, "strategy", None), "db_path", None)
+        want_epoch = epoch_override if epoch_override is not None else self.expected_epoch
+        if db_path and Path(db_path).is_file():
+            conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA busy_timeout=15000;")
+                conn.execute("BEGIN IMMEDIATE;")
+                owner_row = conn.execute("SELECT value FROM settings WHERE key=?", (OWNERSHIP_KEY,)).fetchone()
+                epoch_row = conn.execute("SELECT value FROM settings WHERE key=?", (EPOCH_KEY,)).fetchone()
+                owner = str(json.loads(owner_row["value"]) if owner_row else "legacy").strip().lower()
+                epoch = int(json.loads(epoch_row["value"])) if epoch_row else 0
+                if owner != "channel_manager":
+                    return False, "blocked_not_owner", epoch
+                if want_epoch is not None and epoch != want_epoch:
+                    return False, "blocked_epoch_changed", epoch
+                if self.canary_guard is not None and Path(getattr(self.canary_guard, "db_path", "")).resolve() == Path(db_path).resolve():
+                    if not self.canary_id:
+                        return False, "canary_not_armed", epoch
+                    has_tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='canary_guards'").fetchone()
+                    if not has_tbl:
+                        return False, "canary_not_found", epoch
+                    guard_row = conn.execute("SELECT * FROM canary_guards WHERE canary_id=?", (self.canary_id,)).fetchone()
+                    if not guard_row:
+                        return False, "canary_not_found", epoch
+                    state = str(guard_row["state"] or "")
+                    if state in ("completed", "failed", "uncertain", "disarmed"):
+                        return False, f"canary_locked_{state}", epoch
+                    if state not in ("armed", "active"):
+                        return False, f"canary_invalid_state_{state}", epoch
+                    claimed_key = str(guard_row["claimed_job_key"] or "")
+                    if job_key and claimed_key != job_key:
+                        return False, "canary_job_mismatch", epoch
+                conn.execute("COMMIT;")
+                return True, "ok", epoch
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                return False, "auth_check_error", 0
+            finally:
+                conn.close()
+        if self.manager.get_owner() != "channel_manager":
+            return False, "blocked_not_owner", 0
+        epoch = self.manager.get_epoch()
+        if want_epoch is not None and epoch != want_epoch:
+            return False, "blocked_epoch_changed", epoch
+        return True, "ok", epoch
+
     def complete_and_publish(
         self,
         job_id: int,
@@ -396,39 +450,59 @@ class StageDOrchestratorLoop:
         qa_fn: Callable[[str], tuple[bool, str]] | None = None,
     ) -> dict[str, Any]:
         """Connects finished video -> QA gate -> per-platform publishing -> canary terminal lock."""
-        qa_checker = qa_fn or self._default_qa
-        try:
-            job = self.manager.strategy.record_generation_result(job_id, video_path=video_path, qa_fn=qa_checker)
-            if not job:
+        with self._lock:
+            # Look up job BEFORE mutating anything so wrong job_id can never bypass canary_job_mismatch
+            with self.manager.strategy._immediate_tx() as conn:
+                pre_row = conn.execute("SELECT id, job_key FROM content_strategy_jobs WHERE id=?", (job_id,)).fetchone()
+            pre_key = str(pre_row["job_key"]) if pre_row else ""
+            auth_ok, auth_reason, epoch_at_entry = self._check_authorization(pre_key)
+            if not auth_ok:
+                return {"status": auth_reason, "publish_results": {}}
+            if not pre_row:
                 return {"status": "job_not_found", "publish_results": {}}
-            if self.dispatch_fn is not None and hasattr(self.dispatch_fn, "complete_generation"):
-                self.dispatch_fn.complete_generation(job["job_key"], video_path, qa_fn=qa_checker)
-            pub_results: dict[str, dict[str, Any]] = {}
-            if job.get("status") == "completed" and job.get("qa_status") == "passed" and self.publish_fn is not None:
-                targets = platforms or ["fanpage", "tiktok", "youtube"]
-                pub_results = self.manager.publisher.publish_content(
-                    job["job_key"],
-                    targets,
-                    self.publish_fn,
-                    profile=self.profile,
-                    video_path=job["video_path"],
-                )
-        except Exception as exc:
+            qa_checker = qa_fn or self._default_qa
+            try:
+                job = self.manager.strategy.record_generation_result(job_id, video_path=video_path, qa_fn=qa_checker)
+                if not job:
+                    return {"status": "job_not_found", "publish_results": {}}
+                auth_ok, auth_reason, _ = self._check_authorization(str(job.get("job_key") or ""), epoch_override=epoch_at_entry)
+                if not auth_ok:
+                    return {"status": auth_reason, "job": job, "publish_results": {}}
+                if self.dispatch_fn is not None and hasattr(self.dispatch_fn, "complete_generation"):
+                    disp_rec = self.dispatch_fn.complete_generation(job["job_key"], video_path, qa_fn=qa_checker)
+                    if job.get("status") == "completed" and isinstance(disp_rec, dict) and disp_rec.get("status") != "completed":
+                        return {"status": f"dispatch_{disp_rec.get('status')}", "job": job, "publish_results": {}}
+                pub_results: dict[str, dict[str, Any]] = {}
+                if job.get("status") == "completed" and job.get("qa_status") == "passed" and self.publish_fn is not None:
+                    targets = platforms or ["fanpage", "tiktok", "youtube"]
+                    for plat in targets:
+                        re_ok, re_reason, _ = self._check_authorization(str(job.get("job_key") or ""), epoch_override=epoch_at_entry)
+                        if not re_ok:
+                            return {"status": re_reason, "job": job, "publish_results": pub_results}
+                        res_plat = self.manager.publisher.execute_job(
+                            job["job_key"],
+                            plat,
+                            self.publish_fn,
+                            profile=self.profile,
+                            video_path=job["video_path"],
+                        )
+                        pub_results[str(res_plat.get("platform") or plat)] = res_plat
+            except Exception as exc:
+                if self.canary_guard is not None and self.canary_id:
+                    self.canary_guard.mark_terminal(self.canary_id, "uncertain", note=f"complete_exception: {type(exc).__name__}: {exc}")
+                raise
             if self.canary_guard is not None and self.canary_id:
-                self.canary_guard.mark_terminal(self.canary_id, "uncertain", note=f"complete_exception: {type(exc).__name__}: {exc}")
-            raise
-        if self.canary_guard is not None and self.canary_id:
-            if job.get("status") in ("failed", "uncertain"):
-                self.canary_guard.mark_terminal(self.canary_id, str(job["status"]), note=str(job.get("qa_notes") or job.get("last_error") or ""))
-            elif pub_results:
-                pub_states = [str((r or {}).get("status") or "") for r in pub_results.values()]
-                if any(s == "uncertain" for s in pub_states):
-                    self.canary_guard.mark_terminal(self.canary_id, "uncertain", note="publish_uncertain")
-                elif all(s == "published" for s in pub_states):
-                    self.canary_guard.mark_terminal(self.canary_id, "completed", note="all_platforms_published")
-                elif all(s in ("published", "failed") for s in pub_states):
-                    self.canary_guard.mark_terminal(self.canary_id, "failed", note="partial_or_full_publish_failure")
-        return {"status": str(job.get("status")), "job": job, "publish_results": pub_results}
+                if job.get("status") in ("failed", "uncertain"):
+                    self.canary_guard.mark_terminal(self.canary_id, str(job["status"]), note=str(job.get("qa_notes") or job.get("last_error") or ""))
+                elif pub_results:
+                    pub_states = [str((r or {}).get("status") or "") for r in pub_results.values()]
+                    if any(s == "uncertain" for s in pub_states):
+                        self.canary_guard.mark_terminal(self.canary_id, "uncertain", note="publish_uncertain")
+                    elif all(s == "published" for s in pub_states):
+                        self.canary_guard.mark_terminal(self.canary_id, "completed", note="all_platforms_published")
+                    elif all(s in ("published", "failed") for s in pub_states):
+                        self.canary_guard.mark_terminal(self.canary_id, "failed", note="partial_or_full_publish_failure")
+            return {"status": str(job.get("status")), "job": job, "publish_results": pub_results}
 
     def start(self) -> bool:
         with self._lock:

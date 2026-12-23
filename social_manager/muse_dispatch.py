@@ -334,7 +334,17 @@ class MuseDispatchAdapter:
             self._update(job_key, "failed", "missing_or_empty_video", output_path=str(vp), qa_status="failed", qa_notes="output file missing or empty")
             return self.get_record(job_key)
 
-        qa_ok, qa_note = qa_fn(str(vp)) if qa_fn else (True, "qa_passed")
+        if qa_fn is None:
+            from .video_qa import validate_video_qa
+            qa_checker: Callable[[str], tuple[bool, str]] = validate_video_qa
+        else:
+            qa_checker = qa_fn
+        try:
+            qa_ok, qa_note = qa_checker(str(vp))
+            qa_ok = bool(qa_ok)
+        except Exception as exc:
+            qa_ok = False
+            qa_note = f"qa_exception:{type(exc).__name__}:{exc}"
         final_status = "completed" if qa_ok else "failed"
         qa_st = "passed" if qa_ok else "failed"
         self._update(
@@ -389,6 +399,7 @@ class MuseDispatchAdapter:
         *,
         note: str,
         output_path: str = "",
+        qa_fn: Callable[[str], tuple[bool, str]] | None = None,
     ) -> dict[str, Any] | None:
         """Explicit owner/operator reconciliation of `uncertain` or `dispatching` records."""
         target = str(new_status or "").strip().lower()
@@ -396,6 +407,20 @@ class MuseDispatchAdapter:
             raise ValueError(f"Invalid reconcile target status '{new_status}'")
         if not str(note or "").strip():
             raise ValueError("note is required to reconcile a dispatch record")
+        qa_st, qa_notes = "", ""
+        if target == "completed":
+            out_p = Path(str(output_path or "").strip())
+            if not str(output_path or "").strip() or not out_p.is_file() or out_p.stat().st_size <= 0:
+                raise ValueError("reconcile to 'completed' requires an existing non-empty output_path")
+            if qa_fn is None:
+                from .video_qa import validate_video_qa
+                qa_checker: Callable[[str], tuple[bool, str]] = validate_video_qa
+            else:
+                qa_checker = qa_fn
+            qa_ok, qa_msg = qa_checker(str(out_p))
+            if not qa_ok:
+                raise ValueError(f"reconcile to 'completed' rejected by QA: {qa_msg}")
+            qa_st, qa_notes = "passed", str(qa_msg)[:400]
         with self._immediate_tx() as conn:
             row = conn.execute("SELECT * FROM muse_dispatch_log WHERE job_key=?", (job_key,)).fetchone()
             if not row:
@@ -407,8 +432,10 @@ class MuseDispatchAdapter:
                    SET status=?,
                        result_summary=?,
                        output_path=CASE WHEN ?!='' THEN ? ELSE output_path END,
+                       qa_status=CASE WHEN ?!='' THEN ? ELSE qa_status END,
+                       qa_notes=CASE WHEN ?!='' THEN ? ELSE qa_notes END,
                        updated_at=?
                    WHERE job_key=?""",
-                (target, f"reconciled: {note}"[:400], output_path, output_path, _now_iso(), job_key),
+                (target, f"reconciled: {note}"[:400], output_path, output_path, qa_st, qa_st, qa_notes, qa_notes, _now_iso(), job_key),
             )
             return dict(conn.execute("SELECT * FROM muse_dispatch_log WHERE job_key=?", (job_key,)).fetchone())
