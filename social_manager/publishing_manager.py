@@ -1,0 +1,530 @@
+# -*- coding: utf-8 -*-
+"""
+PR6 — Unified Publishing Manager reusing existing FoxProfile platform adapters.
+
+HONEST INTEGRATION FACT (verified from repository inspection):
+- Facebook: reuses `social_post/fanpage_post.py` (FoxProfile Meta Business Suite session).
+- TikTok:   reuses `social_post/tiktok_post.py` (FoxProfile TikTok Studio session).
+- YouTube:  reuses `social_post/youtube_post.py` (FoxProfile YouTube Studio session).
+  NOTE: This repository does NOT currently implement YouTube Data API v3 OAuth2 video uploads.
+  `YOUTUBE_API_KEY` exists only as an optional field in `social_manager/integrations.py` for
+  comment discovery/read metadata. We do NOT fabricate an OAuth2 upload integration.
+
+Safety guarantees:
+- Independent per-platform publishing job records (`UNIQUE(content_id, platform)`).
+- Atomic `BEGIN IMMEDIATE` claiming prevents duplicate publishing jobs.
+- Never blindly retries `publishing`, `published`, or `uncertain`.
+- Failure on one platform never erases success on another.
+- Zero credentials, cookies, or browser sessions are deleted or modified.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Iterator
+from zoneinfo import ZoneInfo
+
+VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "social_manager.db"
+
+PUBLISH_JOB_STATUSES = ("pending", "publishing", "published", "failed", "uncertain", "cancelled")
+SUPPORTED_PLATFORMS = ("fanpage", "tiktok", "youtube")
+
+# Verified pre-submit failure exit codes from social_post/{fox_common,fb_safety,tiktok_post,youtube_post}.py:
+#   2 = EXIT_NO_FILE, 3 = EXIT_NOT_LOGGED_IN, 4 = EXIT_WRONG_PAGE,
+#   5 = EXIT_FOX_UNAVAILABLE, 6 = EXIT_WRONG_ACCOUNT / EXIT_COOLDOWN,
+#   7 = EXIT_DAILY_LIMIT (YouTube), 10 = EXIT_DRYRUN_REQUIRED.
+# Exit code 8 (EXIT_UNCERTAIN), 1 (EXIT_ERROR), and ANY unknown nonzero code are
+# classified as `uncertain` so an ambiguous post-submit failure is never blindly retried (R2-M1).
+PRE_SUBMIT_FAILURE_CODES = frozenset({2, 3, 4, 5, 6, 7, 10})
+EXIT_UNCERTAIN_CODE = 8
+
+
+def classify_exit_code(returncode: int, output_tail: str = "") -> dict[str, Any]:
+    """Fail-closed subprocess exit code classifier (R2-M1)."""
+    tail = str(output_tail or "")[-300:]
+    if returncode == 0:
+        return {"ok": True, "status": "published", "error": ""}
+    if returncode == EXIT_UNCERTAIN_CODE:
+        return {"ok": False, "status": "uncertain", "error": f"exit_8_uncertain: {tail}"}
+    if returncode in PRE_SUBMIT_FAILURE_CODES:
+        return {"ok": False, "status": "failed", "error": f"pre_submit_exit_{returncode}: {tail}"}
+    return {"ok": False, "status": "uncertain", "error": f"ambiguous_exit_{returncode}: {tail}"}
+
+PLATFORM_ADAPTER_INFO: dict[str, dict[str, str]] = {
+    "fanpage": {
+        "script": "social_post/fanpage_post.py",
+        "auth_mechanism": "existing_foxprofile_browser_session",
+        "requires_relogin": "false",
+    },
+    "tiktok": {
+        "script": "social_post/tiktok_post.py",
+        "auth_mechanism": "existing_foxprofile_browser_session",
+        "requires_relogin": "false",
+    },
+    "youtube": {
+        "script": "social_post/youtube_post.py",
+        "auth_mechanism": "existing_foxprofile_browser_session (Data API v3 OAuth2 upload NOT present in repo)",
+        "requires_relogin": "false",
+    },
+}
+
+PUBLISHING_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS publishing_jobs (
+    publishing_job_id TEXT PRIMARY KEY,
+    content_id TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    profile TEXT NOT NULL DEFAULT '',
+    video_path TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    published_url TEXT NOT NULL DEFAULT '',
+    error_message TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    published_at TEXT NOT NULL DEFAULT '',
+    UNIQUE(content_id, platform)
+);
+CREATE INDEX IF NOT EXISTS idx_pub_jobs_content ON publishing_jobs(content_id);
+CREATE INDEX IF NOT EXISTS idx_pub_jobs_status ON publishing_jobs(status, platform);
+
+CREATE TABLE IF NOT EXISTS publishing_reconciliation_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    publishing_job_id TEXT NOT NULL,
+    content_id TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    old_status TEXT NOT NULL,
+    new_status TEXT NOT NULL,
+    published_url TEXT NOT NULL DEFAULT '',
+    verification_source TEXT NOT NULL DEFAULT 'manual',
+    resolved_by TEXT NOT NULL,
+    notes TEXT NOT NULL,
+    resolved_at TEXT NOT NULL
+);
+"""
+
+RECONCILE_ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    "publishing": frozenset({"uncertain"}),
+    "uncertain": frozenset({"published", "failed", "pending"}),
+}
+
+
+def _now_iso() -> str:
+    return datetime.now(VN_TZ).isoformat(timespec="seconds")
+
+
+def _norm_platform(p: str) -> str:
+    v = (p or "").strip().lower()
+    if v in ("fb", "facebook", "fanpage"):
+        return "fanpage"
+    return v
+
+
+def build_fanpage_plan(
+    *,
+    page: str,
+    video_file: str,
+    video_caption: str = "",
+    photo_files: list[str] | None = None,
+    photo_caption: str = "",
+    video_cover: str = "",
+    video_delay_hours: float = 0,
+) -> list[dict[str, Any]]:
+    """Builds and validates a `fanpage_jobs`-compatible JSON plan for `fanpage_post.py --plan`."""
+    if not str(page or "").strip():
+        raise ValueError("fanpage plan requires non-empty 'page'")
+    if not str(video_file or "").strip():
+        raise ValueError("fanpage plan requires non-empty 'video_file'")
+    return [{
+        "page": str(page).strip(),
+        "photo_files": list(photo_files or []),
+        "photo_caption": str(photo_caption or ""),
+        "video_file": str(video_file).strip(),
+        "video_caption": str(video_caption or ""),
+        "video_cover": str(video_cover or ""),
+        "video_delay_hours": video_delay_hours,
+        "photo_status": "done" if not photo_files else "pending",
+        "video_status": "pending",
+    }]
+
+
+def write_fanpage_plan(plan: list[dict[str, Any]], dest_path: Path | str) -> Path:
+    """Atomically writes a validated `fanpage_jobs` JSON plan file."""
+    dst = Path(dest_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(".tmp")
+    tmp.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, dst)
+    return dst
+
+
+def build_legacy_command(
+    platform: str,
+    *,
+    profile: str,
+    video_path: str = "",
+    plan_path: str = "",
+    caption: str = "",
+    caption_file: str = "",
+    title: str = "",
+    expect_account: str = "",
+    expect_channel: str = "",
+    thumbs: list[str] | None = None,
+    only_pages: list[str] | None = None,
+    no_post: bool = False,
+) -> list[str]:
+    """
+    Builds argv matching the VERIFIED argparse parsers of `social_post/*_post.py` (H2).
+    Never uses shell strings. Rejects passing a raw MP4 to `fanpage_post.py --plan`.
+    """
+    plat = _norm_platform(platform)
+    if plat == "tiktok":
+        vp = Path(video_path)
+        cmd = ["tiktok_post.py", "--profile", profile, "--folder", str(vp.parent), "--file", vp.name]
+        if expect_account:
+            cmd += ["--expect-account", expect_account]
+        if caption_file:
+            cmd += ["--caption-file", caption_file]
+        elif caption:
+            cmd += ["--caption", caption]
+        if no_post:
+            cmd.append("--no-post")
+        return cmd
+    if plat == "youtube":
+        vp = Path(video_path)
+        cmd = ["youtube_post.py", "--profile", profile, "--folder", str(vp.parent), "--file", vp.name]
+        if expect_channel:
+            cmd += ["--expect-channel", expect_channel]
+        if title:
+            cmd += ["--title", title]
+        if caption_file:
+            cmd += ["--caption-file", caption_file]
+        elif caption:
+            cmd += ["--caption", caption]
+        if thumbs:
+            cmd += ["--thumbs", *thumbs]
+        if no_post:
+            cmd.append("--no-post")
+        return cmd
+    if plat == "fanpage":
+        target = plan_path or video_path
+        if not target or str(target).lower().endswith((".mp4", ".mov", ".mkv", ".webm")):
+            raise ValueError("fanpage_post.py --plan requires a fanpage_jobs JSON file, not a raw video path")
+        cmd = ["fanpage_post.py", "--profile", profile, "--plan", str(target)]
+        if only_pages:
+            cmd += ["--only", *only_pages]
+        if no_post:
+            cmd.append("--no-post")
+        return cmd
+    raise ValueError(f"Unsupported platform '{platform}'.")
+
+
+class FoxProfileSubprocessExecutor:
+    """
+    Safe subprocess executor (shell=False) reusing existing `social_post/*_post.py` adapters
+    and FoxProfile sessions, with injectable `run_fn` and `net_slot` hooks for offline testing.
+    """
+
+    def __init__(
+        self,
+        social_post_dir: Path | str | None = None,
+        *,
+        timeout: float = 1800.0,
+        python_exe: str = "",
+        run_fn: Callable[..., Any] | None = None,
+        acquire_slot_fn: Callable[[str], Any] | None = None,
+        release_slot_fn: Callable[[Any], None] | None = None,
+    ) -> None:
+        self.social_post_dir = Path(social_post_dir) if social_post_dir else (Path(__file__).resolve().parent.parent / "social_post")
+        self.timeout = float(timeout)
+        self.python_exe = python_exe or sys.executable
+        self.run_fn = run_fn or subprocess.run
+        self.acquire_slot_fn = acquire_slot_fn
+        self.release_slot_fn = release_slot_fn
+
+    def __call__(self, job: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        plat = _norm_platform(job["platform"])
+        profile = str(job.get("profile") or "")
+        video_path = str(job.get("video_path") or "")
+        if plat in ("tiktok", "youtube") and not video_path:
+            return {"ok": False, "status": "failed", "error": "missing_video_path"}
+        try:
+            script_argv = build_legacy_command(plat, profile=profile, video_path=video_path, **kwargs)
+        except ValueError as exc:
+            return {"ok": False, "status": "failed", "error": str(exc)}
+
+        slot = None
+        if self.acquire_slot_fn is not None:
+            slot = self.acquire_slot_fn(f"publish {plat} {profile}")
+            if not slot:
+                return {"ok": False, "status": "failed", "error": "net_slot_unavailable"}
+        try:
+            proc = self.run_fn(
+                [self.python_exe, *script_argv],
+                cwd=str(self.social_post_dir),
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+            )
+            tail = str(getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "")
+            return classify_exit_code(int(proc.returncode), tail)
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "status": "uncertain", "error": f"subprocess_timeout_{self.timeout}s"}
+        except Exception as exc:
+            return {"ok": False, "status": "uncertain", "error": f"{type(exc).__name__}: {exc}"[:300]}
+        finally:
+            if slot is not None and self.release_slot_fn is not None:
+                self.release_slot_fn(slot)
+
+
+class PublishingManager:
+    """Unified, idempotent per-platform publishing orchestrator."""
+
+    def __init__(self, db_path: Path | str | None = None) -> None:
+        self.db_path = Path(db_path) if db_path else DEFAULT_DB_PATH
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._init_db()
+
+    @contextmanager
+    def _immediate_tx(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            conn = sqlite3.connect(str(self.db_path), timeout=20.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                yield conn
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def _init_db(self) -> None:
+        with self._immediate_tx() as conn:
+            for stmt in [s.strip() for s in PUBLISHING_SCHEMA_SQL.split(";") if s.strip()]:
+                conn.execute(stmt)
+
+    def ensure_job(self, content_id: str, platform: str, *, profile: str = "", video_path: str = "") -> tuple[dict[str, Any], bool]:
+        """Creates at most one publishing job per `(content_id, platform)`."""
+        plat = _norm_platform(platform)
+        if plat not in SUPPORTED_PLATFORMS:
+            raise ValueError(f"Unsupported platform '{platform}'. Expected one of {SUPPORTED_PLATFORMS}")
+        job_id = f"pub:{content_id}:{plat}"
+        ts = _now_iso()
+        with self._immediate_tx() as conn:
+            cur = conn.execute(
+                """INSERT OR IGNORE INTO publishing_jobs(
+                       publishing_job_id, content_id, platform, profile, video_path,
+                       status, attempt_count, published_url, error_message, created_at, updated_at, published_at
+                   ) VALUES(?, ?, ?, ?, ?, 'pending', 0, '', '', ?, ?, '')""",
+                (job_id, content_id, plat, profile, video_path, ts, ts),
+            )
+            row = conn.execute("SELECT * FROM publishing_jobs WHERE publishing_job_id=?", (job_id,)).fetchone()
+        return dict(row), cur.rowcount == 1
+
+    def list_jobs(self, content_id: str = "", platform: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        clauses, params = [], []
+        if content_id:
+            clauses.append("content_id = ?")
+            params.append(content_id)
+        if platform:
+            clauses.append("platform = ?")
+            params.append(_norm_platform(platform))
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(limit)
+        with self._immediate_tx() as conn:
+            rows = conn.execute(f"SELECT * FROM publishing_jobs {where} ORDER BY created_at DESC LIMIT ?", params).fetchall()
+        return [dict(r) for r in rows]
+
+    def execute_job(
+        self,
+        content_id: str,
+        platform: str,
+        executor_fn: Callable[[dict[str, Any]], dict[str, Any]],
+        *,
+        profile: str = "",
+        video_path: str = "",
+    ) -> dict[str, Any]:
+        """
+        Atomically claims and executes one platform publishing job.
+        - Never executes jobs already in `publishing`, `published`, `uncertain`, or `cancelled`.
+        - Exceptions during external execution become `uncertain` (NEVER blindly retried).
+        """
+        job, _ = self.ensure_job(content_id, platform, profile=profile, video_path=video_path)
+        job_id = job["publishing_job_id"]
+        with self._immediate_tx() as conn:
+            cur = conn.execute(
+                """UPDATE publishing_jobs
+                   SET status='publishing', attempt_count=attempt_count+1, updated_at=?
+                   WHERE publishing_job_id=? AND status='pending'""",
+                (_now_iso(), job_id),
+            )
+            if cur.rowcount != 1:
+                row = conn.execute("SELECT * FROM publishing_jobs WHERE publishing_job_id=?", (job_id,)).fetchone()
+                return {**dict(row), "skipped": True}
+            claimed = dict(conn.execute("SELECT * FROM publishing_jobs WHERE publishing_job_id=?", (job_id,)).fetchone())
+
+        try:
+            res = executor_fn(claimed) or {}
+            ok = bool(res.get("ok"))
+            status = str(res.get("status") or ("published" if ok else "failed"))
+            if status not in PUBLISH_JOB_STATUSES:
+                status = "uncertain"
+            url = str(res.get("url") or "")
+            err = str(res.get("error") or "")[:400]
+        except Exception as exc:
+            status = "uncertain"
+            url = ""
+            err = f"{type(exc).__name__}: {exc}"[:400]
+
+        ts = _now_iso()
+        with self._immediate_tx() as conn:
+            conn.execute(
+                """UPDATE publishing_jobs
+                   SET status=?, published_url=?, error_message=?,
+                       published_at=CASE WHEN ?='published' THEN ? ELSE published_at END,
+                       updated_at=?
+                   WHERE publishing_job_id=? AND status='publishing'""",
+                (status, url, err, status, ts, ts, job_id),
+            )
+            final = dict(conn.execute("SELECT * FROM publishing_jobs WHERE publishing_job_id=?", (job_id,)).fetchone())
+        return {**final, "skipped": False}
+
+    def retry_failed_job(self, publishing_job_id: str) -> dict[str, Any] | None:
+        """Explicit owner action: resets ONLY a confirmed `failed` job back to `pending`."""
+        with self._immediate_tx() as conn:
+            cur = conn.execute(
+                "UPDATE publishing_jobs SET status='pending', error_message='', updated_at=? WHERE publishing_job_id=? AND status='failed'",
+                (_now_iso(), publishing_job_id),
+            )
+            if cur.rowcount != 1:
+                return None
+            return dict(conn.execute("SELECT * FROM publishing_jobs WHERE publishing_job_id=?", (publishing_job_id,)).fetchone())
+
+    def publish_content(
+        self,
+        content_id: str,
+        platforms: list[str],
+        executor_fn: Callable[[dict[str, Any]], dict[str, Any]],
+        *,
+        profile: str = "",
+        video_path: str = "",
+    ) -> dict[str, dict[str, Any]]:
+        """Publishes independently to every requested platform; one failure never erases others."""
+        results: dict[str, dict[str, Any]] = {}
+        for plat in platforms:
+            np = _norm_platform(plat)
+            results[np] = self.execute_job(content_id, np, executor_fn, profile=profile, video_path=video_path)
+        return results
+
+    # ---------- M3 Reconciliation for stale `publishing` / `uncertain` jobs ----------
+
+    def find_stale_publishing_jobs(self, stale_after_seconds: int = 3600, *, now: datetime | None = None) -> list[dict[str, Any]]:
+        """Finds jobs stuck in `publishing` past `stale_after_seconds` without auto-failing them."""
+        cur = now.astimezone(VN_TZ) if (now and now.tzinfo) else (now.replace(tzinfo=VN_TZ) if now else datetime.now(VN_TZ))
+        out: list[dict[str, Any]] = []
+        with self._immediate_tx() as conn:
+            rows = conn.execute("SELECT * FROM publishing_jobs WHERE status IN ('publishing','uncertain') ORDER BY updated_at ASC").fetchall()
+        for r in rows:
+            d = dict(r)
+            if d["status"] == "uncertain":
+                out.append(d)
+                continue
+            try:
+                upd = datetime.fromisoformat(d["updated_at"])
+                if upd.tzinfo is None:
+                    upd = upd.replace(tzinfo=VN_TZ)
+                if (cur - upd).total_seconds() >= stale_after_seconds:
+                    out.append(d)
+            except ValueError:
+                out.append(d)
+        return out
+
+    def get_job(self, publishing_job_id: str) -> dict[str, Any] | None:
+        with self._immediate_tx() as conn:
+            row = conn.execute("SELECT * FROM publishing_jobs WHERE publishing_job_id=?", (publishing_job_id,)).fetchone()
+        return dict(row) if row else None
+
+    def reconcile_job(
+        self,
+        publishing_job_id: str,
+        new_status: str,
+        *,
+        resolved_by: str,
+        evidence_note: str,
+        published_url: str = "",
+        verification_source: str = "manual",
+    ) -> dict[str, Any] | None:
+        """
+        Owner-facing, evidence-backed, audited reconciliation (M3):
+        - `publishing -> uncertain`
+        - `uncertain -> published|failed|pending` (requires non-empty evidence_note or published_url)
+        """
+        target = (new_status or "").strip().lower()
+        note = str(evidence_note or "").strip()
+        url = str(published_url or "").strip()
+        if not resolved_by:
+            raise ValueError("resolved_by is required for reconciliation")
+        if target in ("published", "failed", "pending") and not (note or (target == "published" and url)):
+            raise ValueError("evidence_note (or published_url for 'published') is required")
+        ts = _now_iso()
+        with self._immediate_tx() as conn:
+            row = conn.execute("SELECT * FROM publishing_jobs WHERE publishing_job_id=?", (publishing_job_id,)).fetchone()
+            if not row:
+                return None
+            old_status = str(row["status"])
+            allowed = RECONCILE_ALLOWED_TRANSITIONS.get(old_status, frozenset())
+            if target not in allowed:
+                raise ValueError(f"Invalid reconciliation transition '{old_status}' -> '{target}'")
+            conn.execute(
+                """UPDATE publishing_jobs
+                   SET status=?,
+                       published_url=CASE WHEN ?!='' THEN ? ELSE published_url END,
+                       published_at=CASE WHEN ?='published' THEN ? ELSE published_at END,
+                       error_message=CASE WHEN ? IN ('published','pending') THEN '' ELSE ? END,
+                       updated_at=?
+                   WHERE publishing_job_id=? AND status=?""",
+                (target, url, url, target, ts, target, note[:400], ts, publishing_job_id, old_status),
+            )
+            conn.execute(
+                """INSERT INTO publishing_reconciliation_log(
+                       publishing_job_id, content_id, platform, old_status, new_status,
+                       published_url, verification_source, resolved_by, notes, resolved_at
+                   ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    publishing_job_id, row["content_id"], row["platform"], old_status, target,
+                    url, verification_source, str(resolved_by), note[:500], ts,
+                ),
+            )
+            updated = conn.execute("SELECT * FROM publishing_jobs WHERE publishing_job_id=?", (publishing_job_id,)).fetchone()
+        return dict(updated)
+
+    def list_reconciliation_log(self, publishing_job_id: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        with self._immediate_tx() as conn:
+            if publishing_job_id:
+                rows = conn.execute(
+                    "SELECT * FROM publishing_reconciliation_log WHERE publishing_job_id=? ORDER BY id DESC LIMIT ?",
+                    (publishing_job_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM publishing_reconciliation_log ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [dict(r) for r in rows]
