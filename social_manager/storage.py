@@ -642,6 +642,28 @@ class SocialStore:
             ).fetchone()
         return dict(row) if row else None
 
+    def get_latest_daily_report_delivery(self, status: str = "") -> dict[str, Any] | None:
+        with self._conn() as conn:
+            if status:
+                row = conn.execute(
+                    "SELECT * FROM daily_report_deliveries WHERE status = ? ORDER BY updated_at DESC LIMIT 1",
+                    (status,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM daily_report_deliveries ORDER BY updated_at DESC LIMIT 1"
+                ).fetchone()
+        return dict(row) if row else None
+
+    def db_integrity_ok(self) -> tuple[bool, str]:
+        """Read-only SQLite integrity check for /health diagnostics."""
+        try:
+            with self._conn() as conn:
+                res = str(conn.execute("PRAGMA integrity_check;").fetchone()[0])
+            return res.lower() == "ok", res
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"[:160]
+
     def claim_daily_report_delivery(
         self,
         report_key: str,

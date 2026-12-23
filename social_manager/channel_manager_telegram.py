@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import html
 import json
+import logging
 import re
 import threading
 import time
@@ -26,6 +27,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
 
 from .analytics import AnalyticsService
 from .analytics_telegram import _reply_html_chunks, split_html_message
@@ -87,6 +90,12 @@ SOURCE_COMMANDS: list[tuple[str, str]] = [
     ("nguon_delete", "Deactivate reference source (/nguon_delete <id>)"),
 ]
 
+PUBLISHING_COMMANDS: list[tuple[str, str]] = [
+    ("publishing_pending", "List stale or uncertain publishing jobs"),
+    ("publishing_status", "Show status of a publishing job (/publishing_status <job_id>)"),
+    ("publishing_resolve", "Resolve uncertain job (/publishing_resolve <job_id> <status> <evidence>)"),
+]
+
 
 _REG_LOCK = threading.Lock()
 _BOT_REGISTERED_CMDS: "weakref.WeakKeyDictionary[Any, set[str]]" = weakref.WeakKeyDictionary()
@@ -140,6 +149,8 @@ def load_channel_manager_config(path: Path | str | None = None) -> dict[str, Any
             cfg["poll_interval_seconds"] = max(5, int(raw["poll_interval_seconds"]))
         except (TypeError, ValueError):
             pass
+    if isinstance(raw.get("default_profile"), str):
+        cfg["default_profile"] = raw["default_profile"].strip()
     return cfg
 
 
@@ -328,7 +339,10 @@ class DailyManagementReportScheduler:
     def _loop(self) -> None:
         interval = max(5, int(self.config.get("poll_interval_seconds") or 30))
         while not self._stop_event.is_set():
-            self.run_once()
+            try:
+                self.run_once()
+            except Exception:
+                logger.exception("DailyManagementReportScheduler run_once failed; continuing on next interval.")
             self._stop_event.wait(interval)
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -352,6 +366,7 @@ def register_channel_manager_handlers(
     run_reference_fn: Callable[[], str] | None = None,
     include_social_base: bool = True,
     register_help_alias: bool = False,
+    register_source_primary: bool = True,
 ) -> list[str]:
     """
     Registers the single authoritative set of AI Channel Manager commands on an existing TeleBot.
@@ -375,6 +390,7 @@ def register_channel_manager_handlers(
 
     def _guard(m: Any) -> bool:
         if not is_admin_fn(m.from_user):
+            logger.warning("Unauthorized Channel Manager command attempt: cmd=%s user=%s", (m.text or "").split(" ")[0], getattr(m.from_user, "id", "?"))
             bot.reply_to(m, "Chỉ admin mới dùng được lệnh AI Channel Manager.")
             return False
         return True
@@ -390,7 +406,19 @@ def register_channel_manager_handlers(
         def deco(fn: Callable[[Any], Any]):
             if not pending:
                 return fn
-            wrapped = bot.message_handler(commands=pending)(fn)
+
+            def _safe_fn(m: Any) -> Any:
+                try:
+                    return fn(m)
+                except Exception:
+                    logger.exception("Channel Manager command error: cmd=%s", pending[0])
+                    try:
+                        bot.reply_to(m, "Đã xảy ra lỗi nội bộ khi xử lý lệnh. Xem log để biết chi tiết.")
+                    except Exception:
+                        pass
+                    return None
+
+            wrapped = bot.message_handler(commands=pending)(_safe_fn)
             with _REG_LOCK:
                 done_cmds.update(pending)
             registered.extend(pending)
@@ -601,14 +629,35 @@ def register_channel_manager_handlers(
             return
         global_paused = orch.policy.is_global_paused()
         scfg = strategy.get_config()
-        txt = (
-            "Health: OK\n"
-            f"• Social global paused: {global_paused}\n"
-            f"• Strategy config enabled: {scfg.get('enabled')}\n"
-            f"• Analytics enabled: {cfg['analytics_enabled']}\n"
-            f"• Report scheduler enabled: {cfg['daily_report_scheduler_enabled']}"
-        )
-        _reply_html_chunks(bot, m, html.escape(txt))
+        db_ok, db_msg = orch.store.db_integrity_ok()
+        owner_val = orch.store.get_setting("orchestrator_owner", "legacy")
+        epoch_val = orch.store.get_setting("orchestrator_epoch", 0)
+        last_sent = orch.store.get_latest_daily_report_delivery(status="sent")
+        last_any = orch.store.get_latest_daily_report_delivery()
+        latest_rep = analytics.store.get_latest_daily_report()
+
+        lines = [
+            f"Health: {'OK' if db_ok else 'DEGRADED'}",
+            f"• SQLite integrity: {db_msg}",
+            f"• Orchestrator owner: {owner_val} (epoch={epoch_val})",
+            f"• Social global paused: {global_paused}",
+            f"• Strategy enabled: {bool(scfg.get('enabled'))}",
+            f"• Video automation enabled: {bool(cfg.get('video_automation_enabled'))}",
+            f"• Analytics enabled: {bool(cfg.get('analytics_enabled'))}",
+            f"• Report scheduler enabled: {bool(cfg.get('daily_report_scheduler_enabled'))} ({cfg.get('report_time')} {cfg.get('timezone')})",
+            f"• Last sent daily report: {last_sent['report_key'] if last_sent else 'none'}",
+        ]
+        if last_any and last_any["status"] != "sent":
+            lines.append(f"• Latest delivery status: {last_any['report_key']} [{last_any['status']}]")
+        if publishing_manager is not None:
+            pjobs = publishing_manager.list_jobs(limit=200)
+            counts: dict[str, int] = {}
+            for pj in pjobs:
+                counts[pj["status"]] = counts.get(pj["status"], 0) + 1
+            lines.append(f"• Publishing queue: {counts or 'empty'}")
+        if latest_rep and latest_rep.get("overall_status") == "Critical":
+            lines.append(f"• Critical report alert: {latest_rep['report_date']} (check /daily_report)")
+        _reply_html_chunks(bot, m, html.escape("\n".join(lines)))
 
     help_names = ["cm_help", "help"] if register_help_alias else ["cm_help"]
 
@@ -625,46 +674,47 @@ def register_channel_manager_handlers(
     # ---------- PR6 Reference Source Management (/nguon*) ----------
 
     if source_manager is not None:
-        @_cmd(["nguon"])
-        def _nguon(m: Any) -> None:
-            if not _guard(m):
-                return
-            arg = _arg(m)
-            if not arg:
-                st = source_manager.stats()
-                _reply_html_chunks(
-                    bot,
-                    m,
-                    html.escape(
-                        f"Reference sources: active={st['active']}, inactive={st['inactive']}, usages={st['total_usages']}\n"
-                        "Usage: /nguon <url...> | /nguon chay | /nguon_list | /nguon_check <url> | /nguon_stats | /nguon_delete <id>"
-                    ),
-                )
-                return
-            if arg.lower() == "chay":
-                if run_reference_fn is None:
-                    bot.reply_to(m, "Bộ chạy nguồn tham khảo chưa được gắn.")
+        if register_source_primary:
+            @_cmd(["nguon"])
+            def _nguon(m: Any) -> None:
+                if not _guard(m):
                     return
-                orch.store.log_audit(str(m.from_user.id), "nguon_chay", profile_name, {})
-                msg = str(run_reference_fn() or "Đã kích hoạt chạy nguồn tham khảo.")
-                _reply_html_chunks(bot, m, html.escape(msg))
-                return
-            urls = _extract_urls(arg)
-            if not urls:
-                _reply_html_chunks(bot, m, html.escape("ERROR: No valid http/https URL found."))
-                return
-            replies_out: list[str] = []
-            for u in urls:
-                res = source_manager.add_source(u)
-                if not res["ok"]:
-                    status_tag = res.get("status") or "rejected"
-                    replies_out.append(f"ERROR ({status_tag}): {u} — {res['error']}")
-                elif res["created"]:
-                    orch.store.log_audit(str(m.from_user.id), "nguon_add", profile_name, {"source_id": res["source"]["id"]})
-                    replies_out.append(format_added_response(res["source"]))
-                else:
-                    replies_out.append(format_duplicate_response(res["source"], res["reason"]))
-            _reply_html_chunks(bot, m, html.escape("\n\n".join(replies_out)))
+                arg = _arg(m)
+                if not arg:
+                    st = source_manager.stats()
+                    _reply_html_chunks(
+                        bot,
+                        m,
+                        html.escape(
+                            f"Reference sources: active={st['active']}, inactive={st['inactive']}, usages={st['total_usages']}\n"
+                            "Usage: /nguon <url...> | /nguon chay | /nguon_list | /nguon_check <url> | /nguon_stats | /nguon_delete <id>"
+                        ),
+                    )
+                    return
+                if arg.lower() == "chay":
+                    if run_reference_fn is None:
+                        bot.reply_to(m, "Bộ chạy nguồn tham khảo chưa được gắn.")
+                        return
+                    orch.store.log_audit(str(m.from_user.id), "nguon_chay", profile_name, {})
+                    msg = str(run_reference_fn() or "Đã kích hoạt chạy nguồn tham khảo.")
+                    _reply_html_chunks(bot, m, html.escape(msg))
+                    return
+                urls = _extract_urls(arg)
+                if not urls:
+                    _reply_html_chunks(bot, m, html.escape("ERROR: No valid http/https URL found."))
+                    return
+                replies_out: list[str] = []
+                for u in urls:
+                    res = source_manager.add_source(u)
+                    if not res["ok"]:
+                        status_tag = res.get("status") or "rejected"
+                        replies_out.append(f"ERROR ({status_tag}): {u} — {res['error']}")
+                    elif res["created"]:
+                        orch.store.log_audit(str(m.from_user.id), "nguon_add", profile_name, {"source_id": res["source"]["id"]})
+                        replies_out.append(format_added_response(res["source"]))
+                    else:
+                        replies_out.append(format_duplicate_response(res["source"], res["reason"]))
+                _reply_html_chunks(bot, m, html.escape("\n\n".join(replies_out)))
 
         @_cmd(["nguon_list"])
         def _nguon_list(m: Any) -> None:
