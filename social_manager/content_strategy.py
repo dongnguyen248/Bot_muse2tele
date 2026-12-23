@@ -1,16 +1,21 @@
 # -*- coding: utf-8 -*-
 """
-Optional, backward-compatible Content Strategy Scheduler for Muse2Tele.
+PR 2: Production Content Automation Core for Life Philosophy & Fitness.
 
-Production-hardened design:
-- Disabled by default (`enabled: False`) so existing workflows are 100% preserved.
+Design guarantees:
+- Disabled by default (`enabled: False`); importing starts ZERO background workers or Muse calls.
+- EXACTLY ONE video per calendar day (`Asia/Ho_Chi_Minh`) with deterministic alternating rotation:
+  Day 1: life_philosophy -> Day 2: fitness -> Day 3: life_philosophy -> ... (anchored by `rotation_start_date`).
+- One fixed character reused across BOTH categories (character metadata passed explicitly from existing Muse config).
 - Multi-process safe atomic claiming via SQLite `BEGIN IMMEDIATE` (WAL mode).
-- Strict global concurrency limit (`max_concurrent_jobs = 1` by default).
-- Explicit job states: pending | running | dispatched | completed | failed | uncertain | cancelled.
-- Never auto-retries interrupted/timed-out/exceptioned jobs (moves to `uncertain` to prevent duplicate videos).
-- Consistent `Asia/Ho_Chi_Minh` timezone for daily scheduling and date boundaries.
+- Separate Generation states (`pending`, `running`, `dispatched`, `completed`, `failed`, `uncertain`, `cancelled`)
+  and Publishing states (`not_started`, `publishing`, `published`, `publish_failed`, `publish_uncertain`).
+- Generation timeout/exception -> `uncertain` (NEVER blindly retried).
+- Confirmed generation failure (`False`) -> bounded retry with configurable backoff up to `max_attempts`.
+- QA failure -> blocks publishing; bounded regeneration on the SAME daily job (never creates a second daily video).
+- Publishing failure -> retries publishing the SAME `video_path` with unique `publish_key`; never regenerates video.
+- Per-platform publication tracking prevents duplicate posts and refuses blind retry on `publish_uncertain`.
 - Built-in WAL-safe SQLite Online Backup API helper (`backup_database`).
-- Diverse, non-repetitive themes for `fitness` and `life_philosophy`.
 """
 
 from __future__ import annotations
@@ -21,7 +26,7 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from zoneinfo import ZoneInfo
@@ -29,7 +34,7 @@ from zoneinfo import ZoneInfo
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "social_manager.db"
 
-VALID_STATUSES = (
+GEN_STATUSES = (
     "pending",
     "running",
     "dispatched",
@@ -38,6 +43,16 @@ VALID_STATUSES = (
     "uncertain",
     "cancelled",
 )
+
+PUBLISH_STATUSES = (
+    "not_started",
+    "publishing",
+    "published",
+    "publish_failed",
+    "publish_uncertain",
+)
+
+DEFAULT_ROTATION = ("life_philosophy", "fitness")
 
 DEFAULT_CATEGORIES: dict[str, dict[str, Any]] = {
     "fitness": {
@@ -79,6 +94,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_concurrent_jobs": 1,
     "stale_running_seconds": 3600,
     "max_attempts": 3,
+    "retry_backoff_seconds": 300,
+    "max_qa_attempts": 2,
+    "rotation_start_date": "2026-12-23",
+    "rotation": list(DEFAULT_ROTATION),
+    "daily_window_hours": [6, 22],
+    "platforms": ["fanpage", "tiktok", "youtube"],
     "categories": DEFAULT_CATEGORIES,
 }
 
@@ -99,12 +120,40 @@ CREATE TABLE IF NOT EXISTS content_strategy_jobs (
     claimed_by TEXT NOT NULL DEFAULT '',
     last_error TEXT NOT NULL DEFAULT '',
     started_at REAL,
+    next_retry_at REAL,
+    session_id TEXT NOT NULL DEFAULT '',
+    character_ref TEXT NOT NULL DEFAULT '',
+    qa_status TEXT NOT NULL DEFAULT 'not_started',
+    qa_notes TEXT NOT NULL DEFAULT '',
+    qa_attempts INTEGER NOT NULL DEFAULT 0,
+    max_qa_attempts INTEGER NOT NULL DEFAULT 2,
+    video_path TEXT NOT NULL DEFAULT '',
+    publish_status TEXT NOT NULL DEFAULT 'not_started',
+    publish_attempts INTEGER NOT NULL DEFAULT 0,
+    publish_key TEXT NOT NULL DEFAULT '',
+    platform_results TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_cs_jobs_status ON content_strategy_jobs(status, id);
 CREATE INDEX IF NOT EXISTS idx_cs_jobs_profile_cat ON content_strategy_jobs(profile, category, id);
 """
+
+ADDITIVE_COLUMNS: dict[str, str] = {
+    "claimed_by": "TEXT NOT NULL DEFAULT ''",
+    "next_retry_at": "REAL",
+    "session_id": "TEXT NOT NULL DEFAULT ''",
+    "character_ref": "TEXT NOT NULL DEFAULT ''",
+    "qa_status": "TEXT NOT NULL DEFAULT 'not_started'",
+    "qa_notes": "TEXT NOT NULL DEFAULT ''",
+    "qa_attempts": "INTEGER NOT NULL DEFAULT 0",
+    "max_qa_attempts": "INTEGER NOT NULL DEFAULT 2",
+    "video_path": "TEXT NOT NULL DEFAULT ''",
+    "publish_status": "TEXT NOT NULL DEFAULT 'not_started'",
+    "publish_attempts": "INTEGER NOT NULL DEFAULT 0",
+    "publish_key": "TEXT NOT NULL DEFAULT ''",
+    "platform_results": "TEXT NOT NULL DEFAULT '{}'",
+}
 
 
 def now_vn(now: datetime | None = None) -> datetime:
@@ -118,6 +167,19 @@ def now_vn(now: datetime | None = None) -> datetime:
 
 def _now_iso() -> str:
     return datetime.now(VN_TZ).isoformat(timespec="seconds")
+
+
+def rotation_category(
+    day: str | date,
+    start_date: str | date,
+    rotation: tuple[str, ...] | list[str] = DEFAULT_ROTATION,
+) -> str:
+    """Deterministic alternating category anchored by `start_date` (restart-safe)."""
+    rot = [str(c) for c in rotation if c] or list(DEFAULT_ROTATION)
+    d = date.fromisoformat(day) if isinstance(day, str) else day
+    s = date.fromisoformat(start_date) if isinstance(start_date, str) else start_date
+    idx = (d - s).days % len(rot)
+    return rot[idx]
 
 
 def backup_database(src_db: Path | str, dest_db: Path | str) -> Path:
@@ -153,6 +215,16 @@ def load_strategy_config(path: Path | str | None = None) -> dict[str, Any]:
     cfg["max_concurrent_jobs"] = max(1, int(raw.get("max_concurrent_jobs") or 1))
     cfg["stale_running_seconds"] = max(60, int(raw.get("stale_running_seconds") or 3600))
     cfg["max_attempts"] = max(1, int(raw.get("max_attempts") or 3))
+    cfg["retry_backoff_seconds"] = max(0, int(raw.get("retry_backoff_seconds") or 300))
+    cfg["max_qa_attempts"] = max(1, int(raw.get("max_qa_attempts") or 2))
+    if raw.get("rotation_start_date"):
+        cfg["rotation_start_date"] = str(raw["rotation_start_date"])
+    if isinstance(raw.get("rotation"), list) and raw["rotation"]:
+        cfg["rotation"] = [str(c) for c in raw["rotation"]]
+    if isinstance(raw.get("daily_window_hours"), list) and len(raw["daily_window_hours"]) == 2:
+        cfg["daily_window_hours"] = [int(raw["daily_window_hours"][0]), int(raw["daily_window_hours"][1])]
+    if isinstance(raw.get("platforms"), list) and raw["platforms"]:
+        cfg["platforms"] = [str(x) for x in raw["platforms"]]
     raw_cats = raw.get("categories")
     if isinstance(raw_cats, dict):
         for name, val in raw_cats.items():
@@ -177,7 +249,7 @@ def build_category_prompt(
     topic_label: str,
     character_block: str = "",
 ) -> str:
-    """Builds a distinct, category-appropriate video generation prompt."""
+    """Builds a distinct, category-appropriate video generation prompt reusing the fixed character."""
     header = (
         f"[Content Strategy: {category}] Create 1 NEW short vertical video "
         f"(9:16, 1080x1920, 20-45s) for profile '{profile}' — topic \"{topic_label}\"."
@@ -212,7 +284,7 @@ def build_category_prompt(
 
 
 class ContentStrategyScheduler:
-    """Multi-process-safe, persistent scheduler for independent Fitness and Life Philosophy content."""
+    """Multi-process-safe, persistent scheduler for 1/day alternating Life Philosophy & Fitness."""
 
     def __init__(
         self,
@@ -250,18 +322,31 @@ class ContentStrategyScheduler:
 
     def _init_db(self) -> None:
         with self._immediate_tx() as conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS _cs_schema_init (k TEXT PRIMARY KEY)")
             for stmt in [s.strip() for s in SCHEMA_SQL.split(";") if s.strip()]:
                 conn.execute(stmt)
-            # Backward-compatible additive column check if upgrading from v1 draft table
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(content_strategy_jobs)").fetchall()}
-            if "claimed_by" not in cols:
-                conn.execute("ALTER TABLE content_strategy_jobs ADD COLUMN claimed_by TEXT NOT NULL DEFAULT ''")
+            for col_name, col_def in ADDITIVE_COLUMNS.items():
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE content_strategy_jobs ADD COLUMN {col_name} {col_def}")
 
     def get_config(self) -> dict[str, Any]:
         if self._explicit_config is not None:
             return json.loads(json.dumps(self._explicit_config))
         return load_strategy_config(self.config_path)
+
+    def set_enabled(self, enabled: bool) -> dict[str, Any]:
+        """Safely toggles global `enabled` flag in explicit config or config_path."""
+        if self._explicit_config is not None:
+            self._explicit_config["enabled"] = bool(enabled)
+            return self.get_config()
+        cfg = self.get_config()
+        cfg["enabled"] = bool(enabled)
+        if self.config_path:
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.config_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.config_path)
+        return cfg
 
     def _count_running(self, conn: sqlite3.Connection) -> int:
         row = conn.execute("SELECT COUNT(*) AS n FROM content_strategy_jobs WHERE status='running'").fetchone()
@@ -281,50 +366,68 @@ class ContentStrategyScheduler:
                 return candidate
         return themes[seed % len(themes)]
 
-    def recover_interrupted(self, now_ts: float | None = None) -> int:
+    def _decode_row(self, row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            d["platform_results"] = json.loads(d.get("platform_results") or "{}")
+        except (TypeError, ValueError):
+            d["platform_results"] = {}
+        return d
+
+    # ---------- PR 2: Exactly ONE alternating video per calendar day ----------
+
+    def enqueue_rotating_daily_job(
+        self,
+        profile: str,
+        now: datetime | None = None,
+        character_block: str = "",
+        character_ref: str = "",
+    ) -> dict[str, Any] | None:
         """
-        Safely moves stale `running` jobs to `uncertain` (NEVER auto-retries to `pending`!)
-        so an interrupted Muse session cannot accidentally generate duplicate videos.
+        Schedules EXACTLY ONE video per calendar day (Asia/Ho_Chi_Minh), alternating deterministically
+        between configured rotation categories (`life_philosophy` <-> `fitness`).
+        Restart-safe and idempotent: never creates catch-up videos or duplicate daily jobs.
         """
         cfg = self.get_config()
-        stale_sec = float(cfg.get("stale_running_seconds") or 3600)
-        cutoff = (now_ts if now_ts is not None else time.time()) - stale_sec
-        recovered = 0
-        with self._immediate_tx() as conn:
-            rows = conn.execute(
-                "SELECT id FROM content_strategy_jobs WHERE status='running' AND (started_at IS NULL OR started_at <= ?)",
-                (cutoff,),
-            ).fetchall()
-            for r in rows:
-                conn.execute(
-                    "UPDATE content_strategy_jobs SET status='uncertain', started_at=NULL, last_error=?, updated_at=? WHERE id=?",
-                    ("interrupted_check_muse_before_retry", _now_iso(), r["id"]),
-                )
-                recovered += 1
-        return recovered
+        if not cfg.get("enabled"):
+            return None
+        cur_dt = now_vn(now)
+        win = cfg.get("daily_window_hours") or [6, 22]
+        if not (int(win[0]) <= cur_dt.hour < int(win[1])):
+            return None
+        day = cur_dt.strftime("%Y-%m-%d")
+        job_key = f"{profile}:daily:{day}"
+        category = rotation_category(day, cfg["rotation_start_date"], cfg.get("rotation") or DEFAULT_ROTATION)
+        cat_cfg = (cfg.get("categories") or {}).get(category) or {}
+        topic_label = str(cat_cfg.get("topic_label") or category)
+        themes = list(cat_cfg.get("seed_themes") or [f"Daily {category} video"])
+        pub_key = f"pub:{profile}:{day}:{category}"
 
-    def resolve_uncertain(self, job_id: int, outcome: str) -> dict[str, Any] | None:
-        """
-        Explicit operator/reconciler resolution for `uncertain` jobs:
-        - outcome='completed' -> marks completed (no retry)
-        - outcome='failed'    -> marks failed (no retry)
-        - outcome='retry'     -> returns to pending ONLY if attempts < max_attempts
-        """
-        if outcome not in ("completed", "failed", "retry"):
-            raise ValueError("outcome must be 'completed', 'failed', or 'retry'")
         with self._immediate_tx() as conn:
-            row = conn.execute("SELECT * FROM content_strategy_jobs WHERE id=?", (job_id,)).fetchone()
-            if not row:
+            if conn.execute("SELECT 1 FROM content_strategy_jobs WHERE job_key=?", (job_key,)).fetchone():
                 return None
-            if outcome == "retry":
-                next_status = "pending" if int(row["attempts"]) < int(row["max_attempts"]) else "failed"
-            else:
-                next_status = outcome
-            conn.execute(
-                "UPDATE content_strategy_jobs SET status=?, started_at=NULL, claimed_by='', updated_at=? WHERE id=?",
-                (next_status, _now_iso(), job_id),
+            theme = self._pick_theme(conn, profile, category, themes, cur_dt.toordinal())
+            prompt = build_category_prompt(profile, category, theme, topic_label, character_block)
+            ts = _now_iso()
+            cur = conn.execute(
+                """INSERT OR IGNORE INTO content_strategy_jobs(
+                       job_key, profile, category, topic_label, day, slot, theme, prompt,
+                       status, attempts, max_attempts, character_ref, max_qa_attempts,
+                       publish_status, publish_key, platform_results, created_at, updated_at
+                   ) VALUES(?, ?, ?, ?, ?, 1, ?, ?, 'pending', 0, ?, ?, ?, 'not_started', ?, '{}', ?, ?)""",
+                (
+                    job_key, profile, category, topic_label, day, theme, prompt,
+                    int(cfg.get("max_attempts") or 3),
+                    str(character_ref or character_block)[:500],
+                    int(cfg.get("max_qa_attempts") or 2),
+                    pub_key, ts, ts,
+                ),
             )
-            return dict(conn.execute("SELECT * FROM content_strategy_jobs WHERE id=?", (job_id,)).fetchone())
+            if cur.rowcount == 1:
+                return self._decode_row(conn.execute("SELECT * FROM content_strategy_jobs WHERE id=?", (cur.lastrowid,)).fetchone())
+        return None
+
+    # ---------- PR 1 compatibility method ----------
 
     def enqueue_daily_jobs(
         self,
@@ -332,7 +435,7 @@ class ContentStrategyScheduler:
         now: datetime | None = None,
         character_block: str = "",
     ) -> list[dict[str, Any]]:
-        """Creates missing daily jobs for enabled categories using Asia/Ho_Chi_Minh timezone."""
+        """PR 1 compatible per-category enqueue (respects category windows & enabled flags)."""
         cfg = self.get_config()
         if not cfg.get("enabled"):
             return []
@@ -352,34 +455,77 @@ class ContentStrategyScheduler:
                 topic_label = str(cat_cfg.get("topic_label") or category)
                 for slot in range(1, per_day + 1):
                     job_key = f"{profile}:{category}:{day}:{slot}"
-                    exists = conn.execute("SELECT 1 FROM content_strategy_jobs WHERE job_key=?", (job_key,)).fetchone()
-                    if exists:
+                    if conn.execute("SELECT 1 FROM content_strategy_jobs WHERE job_key=?", (job_key,)).fetchone():
                         continue
                     theme = self._pick_theme(conn, profile, category, themes, cur_dt.toordinal() + slot - 1)
                     prompt = build_category_prompt(profile, category, theme, topic_label, character_block)
+                    pub_key = f"pub:{profile}:{day}:{category}:{slot}"
                     ts = _now_iso()
                     cur = conn.execute(
                         """INSERT OR IGNORE INTO content_strategy_jobs(
                                job_key, profile, category, topic_label, day, slot, theme, prompt,
-                               status, attempts, max_attempts, created_at, updated_at
-                           ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)""",
+                               status, attempts, max_attempts, max_qa_attempts, publish_key, created_at, updated_at
+                           ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)""",
                         (
                             job_key, profile, category, topic_label, day, slot, theme, prompt,
-                            int(cfg.get("max_attempts") or 3), ts, ts,
+                            int(cfg.get("max_attempts") or 3),
+                            int(cfg.get("max_qa_attempts") or 2),
+                            pub_key, ts, ts,
                         ),
                     )
                     if cur.rowcount == 1:
-                        created_jobs.append({
-                            "id": int(cur.lastrowid),
-                            "job_key": job_key,
-                            "profile": profile,
-                            "category": category,
-                            "topic_label": topic_label,
-                            "day": day,
-                            "slot": slot,
-                            "theme": theme,
-                        })
+                        created_jobs.append(self._decode_row(conn.execute("SELECT * FROM content_strategy_jobs WHERE id=?", (cur.lastrowid,)).fetchone()))
         return created_jobs
+
+    # ---------- Generation dispatch, recovery & QA ----------
+
+    def recover_interrupted(self, now_ts: float | None = None) -> int:
+        """Moves stale `running` jobs to `uncertain` (NEVER blindly back to `pending`)."""
+        cfg = self.get_config()
+        stale_sec = float(cfg.get("stale_running_seconds") or 3600)
+        cutoff = (now_ts if now_ts is not None else time.time()) - stale_sec
+        recovered = 0
+        with self._immediate_tx() as conn:
+            rows = conn.execute(
+                "SELECT id FROM content_strategy_jobs WHERE status='running' AND (started_at IS NULL OR started_at <= ?)",
+                (cutoff,),
+            ).fetchall()
+            for r in rows:
+                conn.execute(
+                    "UPDATE content_strategy_jobs SET status='uncertain', started_at=NULL, last_error=?, updated_at=? WHERE id=?",
+                    ("interrupted_check_muse_before_retry", _now_iso(), r["id"]),
+                )
+                recovered += 1
+        return recovered
+
+    def resolve_uncertain(self, job_id: int, outcome: str) -> dict[str, Any] | None:
+        if outcome not in ("completed", "failed", "retry"):
+            raise ValueError("outcome must be 'completed', 'failed', or 'retry'")
+        with self._immediate_tx() as conn:
+            row = conn.execute("SELECT * FROM content_strategy_jobs WHERE id=?", (job_id,)).fetchone()
+            if not row:
+                return None
+            if outcome == "retry":
+                next_status = "pending" if int(row["attempts"]) < int(row["max_attempts"]) else "failed"
+            else:
+                next_status = outcome
+            conn.execute(
+                "UPDATE content_strategy_jobs SET status=?, started_at=NULL, next_retry_at=NULL, claimed_by='', updated_at=? WHERE id=?",
+                (next_status, _now_iso(), job_id),
+            )
+            return self._decode_row(conn.execute("SELECT * FROM content_strategy_jobs WHERE id=?", (job_id,)).fetchone())
+
+    def retry_failed_generation(self, job_id: int) -> dict[str, Any] | None:
+        """Explicit admin action: retries ONLY a definitively `failed` generation job."""
+        with self._immediate_tx() as conn:
+            row = conn.execute("SELECT * FROM content_strategy_jobs WHERE id=?", (job_id,)).fetchone()
+            if not row or row["status"] != "failed":
+                return None
+            conn.execute(
+                "UPDATE content_strategy_jobs SET status='pending', attempts=0, next_retry_at=NULL, last_error='', updated_at=? WHERE id=?",
+                (_now_iso(), job_id),
+            )
+            return self._decode_row(conn.execute("SELECT * FROM content_strategy_jobs WHERE id=?", (job_id,)).fetchone())
 
     def dispatch_next(
         self,
@@ -387,16 +533,12 @@ class ContentStrategyScheduler:
         now_ts: float | None = None,
         worker_id: str = "",
     ) -> dict[str, Any] | None:
-        """
-        Atomically claims and dispatches at most 1 job across ALL processes (BEGIN IMMEDIATE).
-        - If `dispatch_fn` returns True  -> status='dispatched'.
-        - If `dispatch_fn` returns False -> cleanly NOT submitted; retry if attempts < max_attempts else 'failed'.
-        - If `dispatch_fn` raises        -> submission outcome unknown; status='uncertain' (NO blind retry!).
-        """
+        """Atomically claims and dispatches at most 1 job across ALL processes (BEGIN IMMEDIATE)."""
         cfg = self.get_config()
         if not cfg.get("enabled"):
             return None
         max_conc = max(1, int(cfg.get("max_concurrent_jobs") or 1))
+        backoff = float(cfg.get("retry_backoff_seconds") or 0)
         ts_num = now_ts if now_ts is not None else time.time()
         claim_owner = worker_id or f"pid:{os.getpid()}:thr:{threading.get_ident()}"
         job: dict[str, Any] | None = None
@@ -405,11 +547,14 @@ class ContentStrategyScheduler:
             if self._count_running(conn) >= max_conc:
                 return None
             row = conn.execute(
-                "SELECT * FROM content_strategy_jobs WHERE status='pending' ORDER BY id ASC LIMIT 1"
+                """SELECT * FROM content_strategy_jobs
+                   WHERE status='pending' AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                   ORDER BY id ASC LIMIT 1""",
+                (ts_num,),
             ).fetchone()
             if not row:
                 return None
-            job = dict(row)
+            job = self._decode_row(row)
             conn.execute(
                 """UPDATE content_strategy_jobs
                    SET status='running', attempts=attempts+1, started_at=?, claimed_by=?, updated_at=?
@@ -436,14 +581,138 @@ class ContentStrategyScheduler:
         with self._immediate_tx() as conn:
             if ok:
                 final_status = "dispatched"
+                next_retry = None
+            elif job["attempts"] >= int(job["max_attempts"]):
+                final_status = "failed"
+                next_retry = None
             else:
-                final_status = "failed" if job["attempts"] >= int(job["max_attempts"]) else "pending"
+                final_status = "pending"
+                next_retry = ts_num + backoff
             conn.execute(
-                "UPDATE content_strategy_jobs SET status=?, started_at=NULL, claimed_by='', updated_at=? WHERE id=?",
-                (final_status, _now_iso(), job["id"]),
+                "UPDATE content_strategy_jobs SET status=?, started_at=NULL, next_retry_at=?, claimed_by='', updated_at=? WHERE id=?",
+                (final_status, next_retry, _now_iso(), job["id"]),
             )
         job["status"] = final_status
+        job["next_retry_at"] = next_retry
         return job
+
+    def record_generation_result(
+        self,
+        job_id: int,
+        *,
+        video_path: str,
+        session_id: str = "",
+        qa_fn: Callable[[str], tuple[bool, str]] | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Records generated video and runs QA.
+        - QA pass -> status='completed', qa_status='passed' (eligible for publishing).
+        - QA fail -> NEVER publishes; triggers bounded regeneration on the SAME daily job
+          until `max_qa_attempts` is exhausted, then marks `failed`.
+        """
+        qa_ok, qa_note = qa_fn(video_path) if qa_fn else (True, "qa_passed")
+        with self._immediate_tx() as conn:
+            row = conn.execute("SELECT * FROM content_strategy_jobs WHERE id=?", (job_id,)).fetchone()
+            if not row:
+                return None
+            if qa_ok:
+                conn.execute(
+                    """UPDATE content_strategy_jobs
+                       SET status='completed', video_path=?, session_id=?, qa_status='passed',
+                           qa_notes=?, qa_attempts=qa_attempts+1, started_at=NULL, claimed_by='', updated_at=?
+                       WHERE id=?""",
+                    (video_path, session_id, qa_note[:400], _now_iso(), job_id),
+                )
+            else:
+                new_qa = int(row["qa_attempts"]) + 1
+                next_status = "pending" if new_qa < int(row["max_qa_attempts"]) else "failed"
+                conn.execute(
+                    """UPDATE content_strategy_jobs
+                       SET status=?, video_path=?, session_id=?, qa_status='failed',
+                           qa_notes=?, qa_attempts=?, last_error=?, started_at=NULL, claimed_by='', updated_at=?
+                       WHERE id=?""",
+                    (next_status, video_path, session_id, qa_note[:400], new_qa, f"qa_failed: {qa_note}"[:400], _now_iso(), job_id),
+                )
+            return self._decode_row(conn.execute("SELECT * FROM content_strategy_jobs WHERE id=?", (job_id,)).fetchone())
+
+    # ---------- Separate Publishing Workflow (never regenerates video!) ----------
+
+    def publish_job(
+        self,
+        job_id: int,
+        publish_fn: Callable[[dict[str, Any], str], dict[str, Any]],
+        platforms: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Publishes an already-completed, QA-passed video across platforms independently.
+        - Blocks if generation not `completed` or `qa_status != 'passed'`.
+        - Skips platforms already `published` (duplicate prevention).
+        - Refuses blind retry on `publish_uncertain`.
+        - On publish failure, keeps generation `completed` so retry NEVER regenerates another video.
+        """
+        cfg = self.get_config()
+        targets = list(platforms or cfg.get("platforms") or ["fanpage", "tiktok", "youtube"])
+        with self._immediate_tx() as conn:
+            row = conn.execute("SELECT * FROM content_strategy_jobs WHERE id=?", (job_id,)).fetchone()
+            if not row:
+                return None
+            job = self._decode_row(row)
+            if job["status"] != "completed" or job["qa_status"] != "passed" or not job["video_path"]:
+                return {**job, "publish_blocked": "qa_or_generation_not_passed"}
+            if job["publish_status"] == "published":
+                return {**job, "publish_blocked": "already_published"}
+            conn.execute(
+                "UPDATE content_strategy_jobs SET publish_status='publishing', publish_attempts=publish_attempts+1, updated_at=? WHERE id=?",
+                (_now_iso(), job_id),
+            )
+            results: dict[str, Any] = dict(job.get("platform_results") or {})
+
+        for plat in targets:
+            prev = results.get(plat) or {}
+            if prev.get("status") in ("published", "publish_uncertain"):
+                continue  # never duplicate a published post or blindly retry an uncertain one
+            try:
+                res = publish_fn(job, plat)
+                st = str(res.get("status") or ("published" if res.get("ok") else "publish_failed"))
+                results[plat] = {
+                    "status": st,
+                    "id": str(res.get("id") or ""),
+                    "url": str(res.get("url") or ""),
+                    "error": str(res.get("error") or ""),
+                }
+            except Exception as exc:
+                results[plat] = {
+                    "status": "publish_uncertain",
+                    "id": "",
+                    "url": "",
+                    "error": str(exc)[:300],
+                }
+
+        statuses = [results.get(p, {}).get("status", "not_started") for p in targets]
+        if all(s == "published" for s in statuses):
+            agg_status = "published"
+        elif any(s == "publish_uncertain" for s in statuses):
+            agg_status = "publish_uncertain"
+        else:
+            agg_status = "publish_failed"
+
+        with self._immediate_tx() as conn:
+            conn.execute(
+                "UPDATE content_strategy_jobs SET publish_status=?, platform_results=?, updated_at=? WHERE id=?",
+                (agg_status, json.dumps(results, ensure_ascii=False), _now_iso(), job_id),
+            )
+            return self._decode_row(conn.execute("SELECT * FROM content_strategy_jobs WHERE id=?", (job_id,)).fetchone())
+
+    # ---------- Queries ----------
+
+    def get_today_job(self, profile: str, now: datetime | None = None) -> dict[str, Any] | None:
+        day = now_vn(now).strftime("%Y-%m-%d")
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM content_strategy_jobs WHERE profile=? AND day=? ORDER BY id DESC LIMIT 1",
+                (profile, day),
+            ).fetchone()
+        return self._decode_row(row) if row else None
 
     def list_jobs(self, status: str = "", category: str = "", limit: int = 20) -> list[dict[str, Any]]:
         clauses, params = [], []
@@ -459,4 +728,4 @@ class ContentStrategyScheduler:
             rows = conn.execute(
                 f"SELECT * FROM content_strategy_jobs {where} ORDER BY id DESC LIMIT ?", params
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [self._decode_row(r) for r in rows]
