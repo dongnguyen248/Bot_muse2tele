@@ -203,27 +203,39 @@ def is_emergency_stopped() -> bool:
     return STOP_FILE.exists()
 
 
-def config_signature(mode: str, privacy: str, selectors: dict[str, Any] | None = None) -> str:
+def config_signature(
+    mode: str,
+    privacy: str,
+    selectors: dict[str, Any] | None = None,
+    media_type: str = "video",
+) -> str:
     """Bam cau hinh mode + privacy + selector chinh de rang buoc marker dry-run."""
     sel_part = ""
     if isinstance(selectors, dict):
-        sel_part = "|".join(
-            str(selectors.get(k) or "")
-            for k in ("post_btn", "post_btn_dialog", "privacy_trigger", "caption_box")
-        )
-    raw = f"{mode}|{privacy}|{sel_part}"
+        keys = ("post_btn", "post_btn_dialog", "privacy_trigger", "caption_box")
+        if media_type != "video":
+            keys = keys + ("feed_open_btn", "file_input")
+        sel_part = "|".join(str(selectors.get(k) or "") for k in keys)
+    raw = f"{mode}|{privacy}|{sel_part}" if media_type == "video" else f"{media_type}|{mode}|{privacy}|{sel_part}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def record_dryrun_ok(profile: str, mode: str, privacy: str, sig: str) -> None:
-    """Ghi marker dry-run thanh cong cho profile + cau hinh hien tai."""
+def record_dryrun_ok(
+    profile: str,
+    mode: str,
+    privacy: str,
+    sig: str,
+    media_type: str = "video",
+) -> None:
+    """Ghi marker dry-run thanh cong cho profile + loai noi dung + cau hinh hien tai."""
     try:
         data = json.loads(DRYRUN_MARKER_FILE.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             data = {}
     except (OSError, ValueError):
         data = {}
-    data[profile] = {
+    key = profile if media_type == "video" else f"{profile}|{media_type}"
+    data[key] = {
         "at": datetime.now().isoformat(timespec="minutes"),
         "mode": mode,
         "privacy": privacy,
@@ -238,13 +250,15 @@ def check_dryrun_marker(
     privacy: str,
     sig: str,
     max_age_hours: float = 48.0,
+    media_type: str = "video",
 ) -> tuple[bool, str]:
-    """Kiem tra da co dry-run dat gan day cho dung profile/mode/privacy/selector chua."""
+    """Kiem tra da co dry-run dat cho dung profile/loai/mode/privacy/selector chua (max_age_hours<=0: khong het han)."""
     try:
         data = json.loads(DRYRUN_MARKER_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False, "chua co dry-run dat gan day cho cau hinh nay"
-    rec = data.get(profile) if isinstance(data, dict) else None
+    key = profile if media_type == "video" else f"{profile}|{media_type}"
+    rec = data.get(key) if isinstance(data, dict) else None
     if not isinstance(rec, dict):
         return False, "chua co dry-run dat gan day cho cau hinh nay"
     if rec.get("mode") != mode or rec.get("privacy") != privacy or (sig and rec.get("sig") != sig):
@@ -253,6 +267,7 @@ def check_dryrun_marker(
         at = datetime.fromisoformat(str(rec.get("at") or ""))
     except ValueError:
         return False, "marker dry-run hong"
-    if datetime.now() - at > timedelta(hours=max(1.0, float(max_age_hours))):
-        return False, f"marker dry-run da qua {max_age_hours:g}h"
+    if max_age_hours is not None and float(max_age_hours) > 0:
+        if datetime.now() - at > timedelta(hours=max(1.0, float(max_age_hours))):
+            return False, f"marker dry-run da qua {max_age_hours:g}h"
     return True, ""

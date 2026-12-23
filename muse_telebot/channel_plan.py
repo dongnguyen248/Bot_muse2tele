@@ -392,13 +392,34 @@ def next_action(rec: dict, muse_idle: bool, now: float | None = None) -> str:
     return "wait"
 
 
-def video_prompt(profile: str, item: dict, n: int, done_titles: list[str], idea: str = "") -> str:
+def character_block(character: dict | None = None, has_files: bool = False) -> str:
+    """Doan prompt giu 1 nhan vat co dinh qua nhieu ngay cho che do doc lap."""
+    char = character if isinstance(character, dict) else {}
+    desc = str(char.get("description") or "").strip()
+    if desc or has_files:
+        parts = ["NHÂN VẬT CỐ ĐỊNH (BẮT BUỘC đồng nhất mỗi ngày):"]
+        if desc:
+            parts.append(desc)
+        if has_files:
+            parts.append("Dùng đúng nhân vật trong ảnh tham chiếu đính kèm (giữ nguyên gương mặt, kiểu tóc, trang phục, giọng đọc).")
+        else:
+            parts.append("Giữ nguyên gương mặt, kiểu tóc, trang phục, độ tuổi và giọng đọc xuyên suốt mọi ngày.")
+        return "\n".join(parts) + "\n"
+    return (
+        "NHÂN VẬT CỐ ĐỊNH: Chưa khóa nhân vật — hãy tạo 1 nhân vật chính rõ mặt, trang phục và giọng đọc cố định, "
+        "rồi ghi thêm 1 dòng `NHANVAT: <mô tả ngoại hình, trang phục, giọng>` để bot lưu dùng chung cho các ngày sau.\n"
+    )
+
+
+def video_prompt(profile: str, item: dict, n: int, done_titles: list[str], idea: str = "",
+                 character: dict | None = None, has_char_files: bool = False) -> str:
     made = "\n".join(f"- {t}" for t in done_titles[-12:])
     head = (f"[Kế hoạch kênh] Video {n}/{item['per_day']} hôm nay cho {item['label']} — chủ đề \"{item['topic']}\".\n"
             + (f"Dạng: {item['format']}.\n" if item.get("format") else "")
             + (f"Khán giả: {item['audience']}. " if item.get("audience") else "")
             + (f"Hook: {item['hook']}.\n" if item.get("hook") else "")
             + (f"Chủ dặn: {item['brief']}\n" if item.get("brief") else "")
+            + character_block(character, has_files=has_char_files)
             + (f"Ý tưởng gợi ý cho video này: {idea}\n" if idea else "")
             + (f"Các video đã làm cho kênh này (KHÔNG lặp lại ý / tập / tiêu đề):\n{made}\n" if made else ""))
     if item.get("kind") == "longtieng":

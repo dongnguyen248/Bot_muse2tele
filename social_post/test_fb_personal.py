@@ -138,6 +138,8 @@ def isolated_env(tmp_path, monkeypatch):
     monkeypatch.setattr(auto_post, "EVENTS_FILE", tmp_path / "auto_post_events.jsonl")
     monkeypatch.setattr(auto_post, "CONTROL_FILE", tmp_path / "auto_post_control.json")
     monkeypatch.setattr(auto_post, "GAP_FILE", tmp_path / "post_gaps.json")
+    monkeypatch.setattr(auto_post, "DAILY_UPLOAD_FILE", tmp_path / "daily_upload_schedule.json")
+    monkeypatch.setattr(auto_post, "DAILY_SLOT_FILE", tmp_path / "daily_upload_slot.json")
     monkeypatch.setattr(auto_post, "log", lambda *a, **k: None)
 
 
@@ -227,6 +229,9 @@ def test_3_uncertain_after_click_no_retry_real_history(tmp_path, monkeypatch):
     _patch_session(monkeypatch, fb)
     monkeypatch.setattr(fp, "_wait_upload_ready", lambda *a, **k: None)
     monkeypatch.setattr(fp, "_select_privacy", lambda f, p: True)
+    monkeypatch.setattr(fp, "_has_file_input", lambda f, timeout_s=15.0: True)
+    monkeypatch.setattr(fp, "_wait_upload_ready", lambda *a, **k: None)
+    monkeypatch.setattr(fp, "type_human", lambda *a, **k: None)
     monkeypatch.setattr(fp, "_verify_privacy_label", lambda f, p: (True, "Chỉ mình tôi"))
     monkeypatch.setattr(fp, "_verify_posted", MagicMock(side_effect=RuntimeError("network drop")))
 
@@ -532,6 +537,9 @@ def test_I_dryrun_guard_and_emergency_stop(tmp_path, monkeypatch):
     _patch_session(monkeypatch, fb)
     monkeypatch.setattr(fp, "_wait_upload_ready", lambda *a, **k: None)
     monkeypatch.setattr(fp, "_select_privacy", lambda f, p: True)
+    monkeypatch.setattr(fp, "_has_file_input", lambda f, timeout_s=15.0: True)
+    monkeypatch.setattr(fp, "_wait_upload_ready", lambda *a, **k: None)
+    monkeypatch.setattr(fp, "type_human", lambda *a, **k: None)
     monkeypatch.setattr(fp, "_verify_privacy_label", lambda f, p: (True, "Chỉ mình tôi"))
     monkeypatch.setattr(fp, "_verify_posted", lambda *a, **k: True)
 
@@ -701,3 +709,160 @@ def test_L_fanpage_first_then_fb_personal_and_no_repost(tmp_path, monkeypatch):
     qvid2 = qdir / "clip_both_copy.mp4"
     qvid2.write_bytes(b"\x00\x00\x00\x00ftyp" + b"a" * 1024)
     assert auto_post.post_fb_personal("MuseBoth", "MuseBoth", ["MuseBoth"], qvid2, "cap", dry=False) == auto_post.EXIT_DUPLICATE
+
+
+def test_M_image_dryrun_and_separate_nonexpiring_marker(tmp_path, monkeypatch):
+    img = tmp_path / "photo.jpg"
+    img.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 512)
+    fb_safety.CONFIG_FILE.write_text(
+        json.dumps({"MuseTest": {"enabled": True, "require_dryrun": True, "privacy": "only_me"}}),
+        encoding="utf-8",
+    )
+    fb = FakeBrowser(
+        visible={
+            fp.SELECTORS["feed_open_btn"]: True,
+            fp.SELECTORS["file_input"]: True,
+            fp.SELECTORS["caption_box"]: True,
+            fp.SELECTORS["privacy_trigger"]: True,
+            fp.SELECTORS["post_btn_dialog"]: True,
+        },
+    )
+    _patch_session(monkeypatch, fb)
+    monkeypatch.setattr(fp, "_has_file_input", lambda f, timeout_s=15.0: True)
+    monkeypatch.setattr(fp, "_wait_upload_ready", lambda *a, **k: None)
+    monkeypatch.setattr(fp, "type_human", lambda *a, **k: None)
+    monkeypatch.setattr(fp, "_select_privacy", lambda f, p: True)
+
+    # Dry-run anh thanh cong, KHONG bam Dang
+    assert fp.run("MuseTest", image_path=img, caption="Bai anh #fit", mode="feed", privacy="only_me", dry_run=True) == fp.EXIT_OK
+    assert fp.SELECTORS["post_btn_dialog"] not in fb.clicks
+    assert fb.uploads == [[img]]
+
+    # Marker anh tach rieng khoi marker video
+    vid_sig = fb_safety.config_signature("reels", "only_me", fp.SELECTORS, media_type="video")
+    fb_safety.record_dryrun_ok("MuseTest", "reels", "only_me", vid_sig, media_type="video")
+    raw = json.loads(fb_safety.DRYRUN_MARKER_FILE.read_text(encoding="utf-8"))
+    assert "MuseTest" in raw and "MuseTest|image" in raw
+
+    # Qua 200h: marker video het han sau 48h, marker anh VAN con hieu luc
+    old_at = (datetime.now() - timedelta(hours=200)).isoformat(timespec="minutes")
+    raw["MuseTest"]["at"] = old_at
+    raw["MuseTest|image"]["at"] = old_at
+    fb_safety.atomic_write_json(fb_safety.DRYRUN_MARKER_FILE, raw)
+
+    assert fb_safety.check_dryrun_marker("MuseTest", "reels", "only_me", vid_sig, 48.0, media_type="video")[0] is False
+    img_sig = fb_safety.config_signature("feed", "only_me", fp.SELECTORS, media_type="image")
+    assert fb_safety.check_dryrun_marker("MuseTest", "feed", "only_me", img_sig, 0.0, media_type="image")[0] is True
+
+    # Doi privacy hoac selector -> marker anh mat hieu luc (EXIT_DRYRUN_REQUIRED)
+    assert fp.run("MuseTest", image_path=img, caption="x", mode="feed", privacy="public", dry_run=False) == fp.EXIT_DRYRUN_REQUIRED
+    monkeypatch.setitem(fp.SELECTORS, "feed_open_btn", "changed-selector")
+    assert fp.run("MuseTest", image_path=img, caption="x", mode="feed", privacy="only_me", dry_run=False) == fp.EXIT_DRYRUN_REQUIRED
+
+
+def test_M2_image_safety_rejects_reels_and_uncertain(tmp_path, monkeypatch):
+    img = tmp_path / "photo2.jpg"
+    img.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 512)
+    fb_safety.CONFIG_FILE.write_text(
+        json.dumps({"MuseTest": {"enabled": True, "require_dryrun": False, "privacy": "only_me"}}),
+        encoding="utf-8",
+    )
+
+    # Bai anh khong ho tro mode reels
+    assert fp.run("MuseTest", image_path=img, caption="x", mode="reels", dry_run=True) == fp.EXIT_ERROR
+
+    # Ton trong STOP va cooldown
+    fb_safety.STOP_FILE.write_text("1", encoding="utf-8")
+    assert fp.run("MuseTest", image_path=img, caption="x", mode="feed", dry_run=False) == fp.EXIT_COOLDOWN
+    fb_safety.STOP_FILE.unlink()
+
+    fb_safety.set_cooldown("MuseTest", "checkpoint", 24.0)
+    assert fp.run("MuseTest", image_path=img, caption="x", mode="feed", dry_run=False) == fp.EXIT_COOLDOWN
+    fb_safety.COOLDOWN_FILE.unlink()
+
+    # Sau khi bam Dang ma khong xac minh duoc -> EXIT_UNCERTAIN (8)
+    fb = FakeBrowser(
+        visible={
+            fp.SELECTORS["feed_open_btn"]: True,
+            fp.SELECTORS["file_input"]: True,
+            fp.SELECTORS["caption_box"]: True,
+            fp.SELECTORS["privacy_trigger"]: True,
+            fp.SELECTORS["post_btn_dialog"]: True,
+        },
+    )
+    _patch_session(monkeypatch, fb)
+    monkeypatch.setattr(fp, "_select_privacy", lambda f, p: True)
+    monkeypatch.setattr(fp, "_has_file_input", lambda f, timeout_s=15.0: True)
+    monkeypatch.setattr(fp, "_wait_upload_ready", lambda *a, **k: None)
+    monkeypatch.setattr(fp, "type_human", lambda *a, **k: None)
+    monkeypatch.setattr(fp, "_verify_privacy_label", lambda f, p: (True, "Chỉ mình tôi"))
+    monkeypatch.setattr(fp, "_verify_posted", lambda *a, **kw: False)
+    assert fp.run("MuseTest", image_path=img, caption="Bai anh #fit", mode="feed", privacy="only_me", dry_run=False) == fp.EXIT_UNCERTAIN
+    assert fp.SELECTORS["post_btn_dialog"] in fb.clicks
+
+
+def test_N_deferred_item_does_not_starve_next_video_in_queue(tmp_path, monkeypatch):
+    qdir = auto_post.QUEUE_DIR / "MuseQueue"
+    qdir.mkdir(parents=True)
+    v1 = qdir / "01_first.mp4"
+    v2 = qdir / "02_second.mp4"
+    v1.write_bytes(b"\x00\x00\x00\x00ftyp" + b"1" * 512)
+    v2.write_bytes(b"\x00\x00\x00\x00ftyp" + b"2" * 512)
+
+    fb_safety.CONFIG_FILE.write_text(
+        json.dumps({"MuseQueue": {"enabled": True, "require_dryrun": False, "hours": "11-13"}}),
+        encoding="utf-8",
+    )
+    auto_post.MAP_FILE.write_text(
+        json.dumps({"profiles": {"MuseQueue": {"fanpages": [{"id": "111", "name": "Page1"}]}}}),
+        encoding="utf-8",
+    )
+    calls = []
+    monkeypatch.setattr(auto_post, "run_script", lambda args: (calls.append((args[0], args)), 0)[1])
+    monkeypatch.setattr(auto_post, "take_net_slot", lambda who: "tok")
+    monkeypatch.setattr(auto_post.net_slot, "release", lambda tok: None)
+    monkeypatch.setattr(auto_post, "REQUIRE_KIT", False)
+    monkeypatch.setattr(auto_post, "STABLE_SECONDS", 0)
+    monkeypatch.setattr(auto_post, "DRY_RUN", False)
+    monkeypatch.setattr(auto_post, "fanpage_pages", lambda h, k, f: [{"id": "111", "name": "Page1"}])
+
+    state = {
+        "MuseQueue": {
+            "01_first.mp4": {
+                "fanpage": {"status": "done", "attempts": 0},
+                "fb_personal": {"status": "pending", "attempts": 0, "next_at": "2099-01-01T00:00"},
+            }
+        }
+    }
+    auto_post.process_profile({"name": "MuseQueue", "auto_post_fanpage": True}, state, dry=False)
+    assert len(calls) == 1
+    assert calls[0][0] == "fanpage_post.py"
+    assert "02_second" in str(calls[0][1])
+
+
+def test_O_daily_random_upload_hour_host_time(tmp_path, monkeypatch):
+    sched = tmp_path / "daily_upload_schedule.json"
+    slot = tmp_path / "daily_upload_slot.json"
+    monkeypatch.setattr(auto_post, "DAILY_UPLOAD_FILE", sched)
+    monkeypatch.setattr(auto_post, "DAILY_SLOT_FILE", slot)
+    sched.write_text(json.dumps({"enabled": True, "hours": [8, 9, 10]}), encoding="utf-8")
+
+    # Random gio trong {8, 9, 10} + phut/giay ngau nhien, giu co dinh trong cung 1 ngay
+    w1, msg1 = auto_post.daily_random_wait(datetime(2026, 12, 20, 6, 30, 0))
+    data = json.loads(slot.read_text(encoding="utf-8"))
+    chosen, minute, second = data["hour"], data["minute"], data["second"]
+    assert chosen in (8, 9, 10) and 0 <= minute <= 59 and 0 <= second <= 59
+    slot_dt = datetime(2026, 12, 20, chosen, minute, second)
+    assert w1 == slot_dt
+    assert f"{chosen:02d}:{minute:02d}:{second:02d}" in msg1
+
+    # Truoc dung giay -> van cho
+    assert auto_post.daily_random_wait(slot_dt - timedelta(seconds=1))[0] == slot_dt
+
+    # Trong dung cua so 1h tu slot_dt -> cho phep dang (None)
+    assert auto_post.daily_random_wait(slot_dt + timedelta(seconds=10)) == (None, "")
+    assert json.loads(slot.read_text(encoding="utf-8")) == data
+
+    # Sau cua so 1h -> hoan sang ngay hom sau de random lai
+    w2, _ = auto_post.daily_random_wait(slot_dt + timedelta(hours=1, seconds=5))
+    assert w2 == datetime(2026, 12, 21, 0, 1)

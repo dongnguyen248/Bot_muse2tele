@@ -381,13 +381,20 @@ def _pick_visible_btn(fb: Any, *selectors: str, timeout_s: float = 5.0) -> str |
         time.sleep(0.4)
 
 
-def _wait_upload_ready(fb: Any, profile: str, cooldown_hours: float, video_name: str, timeout_s: float) -> None:
-    """Cho video tai len va xu ly xong: het trang thai dang tai/xu ly hoac co thong bao san sang, kem nut bat."""
+def _wait_upload_ready(
+    fb: Any,
+    profile: str,
+    cooldown_hours: float,
+    media_name: str,
+    timeout_s: float,
+    media_label: str = "video",
+) -> None:
+    """Cho media tai len va xu ly xong: het trang thai dang tai/xu ly hoac co thong bao san sang, kem nut bat."""
     deadline = time.time() + timeout_s
     proc_re = SELECTORS["video_processing_text"]
     ready_re = SELECTORS["video_ready_text"]
     while time.time() < deadline:
-        check_safety(fb, profile, cooldown_hours, video_name)
+        check_safety(fb, profile, cooldown_hours, media_name)
         state = eval_retry(
             fb,
             f"""() => {{
@@ -404,7 +411,7 @@ def _wait_upload_ready(fb: Any, profile: str, cooldown_hours: float, video_name:
             if state.get("readyText") or not state.get("processing"):
                 return
         time.sleep(3)
-    raise TimeoutError(f"Qua {timeout_s:g}s ma video chua xu ly xong")
+    raise TimeoutError(f"Qua {timeout_s:g}s ma {media_label} chua xu ly xong")
 
 
 def _read_privacy_label(fb: Any) -> str:
@@ -597,23 +604,38 @@ def _extract_post_url(fb: Any) -> str:
 
 def run(
     profile: str,
-    video_path: Path,
-    caption: str,
+    video_path: Path | None = None,
+    caption: str = "",
     mode: str = "reels",
     privacy: str = "only_me",
     dry_run: bool = False,
     keep_open: bool = False,
     upload_wait: float = 600.0,
     skip_dryrun_check: bool = False,
+    image_path: Path | None = None,
 ) -> int:
-    """Chay luong dang video len trang ca nhan Facebook (fail-closed)."""
+    """Chay luong dang video hoac anh+chu len trang ca nhan Facebook (fail-closed)."""
     t0 = time.time()
     if fb_safety.is_emergency_stopped():
         log("DUNG KHAN CAP: phat hien file data/fb_personal.STOP -> ngung moi tac vu fb_personal")
         return EXIT_COOLDOWN
 
-    if not video_path.is_file():
-        log(f"Khong tim thay file video: {video_path}")
+    if (video_path is None) == (image_path is None):
+        log("LOI: phai chi dinh dung 1 trong --video hoac --image")
+        return EXIT_ERROR
+
+    is_image = image_path is not None
+    if is_image and mode != "feed":
+        log("LOI: bai anh+chu chi ho tro --mode feed")
+        return EXIT_ERROR
+
+    media_path = image_path if is_image else video_path
+    assert media_path is not None
+    media_type = "image" if is_image else "video"
+    media_label = "anh" if is_image else "video"
+
+    if not media_path.is_file():
+        log(f"Khong tim thay file {media_label}: {media_path}")
         return EXIT_NO_FILE
 
     cfg = load_fb_personal_config(profile)
@@ -622,9 +644,12 @@ def run(
         log(f"Profile '{profile}' dang trong {cd_msg} -> bo qua")
         return EXIT_COOLDOWN
 
-    sig = fb_safety.config_signature(mode, privacy, SELECTORS)
+    sig = fb_safety.config_signature(mode, privacy, SELECTORS, media_type=media_type)
+    max_age = 0.0 if is_image else cfg["dryrun_max_age_hours"]
     if not dry_run and cfg.get("require_dryrun", True) and not skip_dryrun_check:
-        ok_dr, why_dr = fb_safety.check_dryrun_marker(profile, mode, privacy, sig, cfg["dryrun_max_age_hours"])
+        ok_dr, why_dr = fb_safety.check_dryrun_marker(
+            profile, mode, privacy, sig, max_age, media_type=media_type
+        )
         if not ok_dr:
             log(f"KHONG dang that: {why_dr} (hay chay --dry-run truoc hoac dung --skip-dryrun-check)")
             return EXIT_DRYRUN_REQUIRED
@@ -649,10 +674,10 @@ def run(
         log(f"[{time.time()-t0:.1f}s] Mo Facebook va kiem tra dang nhap/tu cach trang ca nhan")
         _navigate_safe(fb, URLS["home"])
         human_delay(1.5, 3.0)
-        check_safety(fb, profile, cfg["cooldown_hours"], video_path.name)
+        check_safety(fb, profile, cfg["cooldown_hours"], media_path.name)
 
         _ensure_personal_actor(fb)
-        check_safety(fb, profile, cfg["cooldown_hours"], video_path.name)
+        check_safety(fb, profile, cfg["cooldown_hours"], media_path.name)
         ok_mode, mode_msg = _confirm_personal_mode(fb)
         log(f"[{time.time()-t0:.1f}s] Kiem tra tu cach trang ca nhan: {mode_msg}")
         if not ok_mode:
@@ -660,14 +685,15 @@ def run(
 
         human_delay(2.0, 4.0)
 
-        _open_composer_and_wait_input(fb, profile, cfg["cooldown_hours"], video_path.name, mode, t0)
+        _open_composer_and_wait_input(fb, profile, cfg["cooldown_hours"], media_path.name, mode, t0)
 
-        log(f"[{time.time()-t0:.1f}s] Upload video: {video_path}")
-        fb.upload([video_path], input_selector=SELECTORS["file_input"], timeout=30_000)
+        log(f"[{time.time()-t0:.1f}s] Upload {media_label}: {media_path}")
+        fb.upload([media_path], input_selector=SELECTORS["file_input"], timeout=30_000)
         human_delay(1.5, 3.0)
 
-        log(f"[{time.time()-t0:.1f}s] Cho xu ly video (toi da {upload_wait:g}s)")
-        _wait_upload_ready(fb, profile, cfg["cooldown_hours"], video_path.name, upload_wait)
+        wait_s = min(upload_wait, 120.0) if is_image else upload_wait
+        log(f"[{time.time()-t0:.1f}s] Cho tai {media_label} (toi da {wait_s:g}s)")
+        _wait_upload_ready(fb, profile, cfg["cooldown_hours"], media_path.name, wait_s, media_label=media_label)
         human_delay(0.8, 1.8)
 
         if mode == "reels" and not fb.wait_visible(SELECTORS["caption_box"], 4):
@@ -695,7 +721,7 @@ def run(
             msg = f"khong dat/xac nhan duoc privacy {privacy}"
             if dry_run:
                 LOG_DIR.mkdir(parents=True, exist_ok=True)
-                shot_path = LOG_DIR / f"dryrun_fb_personal_{video_path.stem}_privacy_fail.png"
+                shot_path = LOG_DIR / f"dryrun_fb_personal_{media_path.stem}_privacy_fail.png"
                 save_shot(fb, shot_path)
                 log(f"--dry-run: {msg} (anh: {shot_path})")
             raise RuntimeError(msg)
@@ -706,10 +732,11 @@ def run(
             post_seen = _pick_visible_btn(fb, SELECTORS["post_btn_dialog"], SELECTORS["post_btn"], timeout_s=5)
             log(f"[{time.time()-t0:.1f}s] --dry-run: nut Dang {'DA THAY (' + post_seen + ')' if post_seen else 'KHONG THAY'} (KHONG bam)")
             LOG_DIR.mkdir(parents=True, exist_ok=True)
-            shot_path = LOG_DIR / f"dryrun_fb_personal_{video_path.stem}.png"
+            prefix = "dryrun_fb_personal_img_" if is_image else "dryrun_fb_personal_"
+            shot_path = LOG_DIR / f"{prefix}{media_path.stem}.png"
             save_shot(fb, shot_path)
-            fb_safety.record_dryrun_ok(profile, mode, privacy, sig)
-            log(f"[{time.time()-t0:.1f}s] --dry-run: dat ({mode_msg}), da luu marker dryrun, chup {shot_path}, KHONG bam Dang")
+            fb_safety.record_dryrun_ok(profile, mode, privacy, sig, media_type=media_type)
+            log(f"[{time.time()-t0:.1f}s] --dry-run: dat ({mode_msg}), da luu marker dryrun ({media_type}), chup {shot_path}, KHONG bam Dang")
             return EXIT_OK
 
         for _ in range(2):
@@ -731,18 +758,18 @@ def run(
             raise RuntimeError(
                 f"Quyen rieng tu ngay truoc khi bam Dang khong khop '{privacy}' ({priv_pre_txt!r}) -> KHONG dang"
             )
-        log(f"[{time.time()-t0:.1f}s] Bam nut Dang ({mode}, {privacy})")
+        log(f"[{time.time()-t0:.1f}s] Bam nut Dang ({media_type}, {mode}, {privacy})")
         fb.click(post_sel, timeout=15_000)
         clicked = True  # Tu day tro di KHONG duoc retry: moi loi tra EXIT_UNCERTAIN
 
-        check_safety(fb, profile, cfg["cooldown_hours"], video_path.name)
-        ok = _verify_posted(fb, profile, cfg["cooldown_hours"], video_path.name, mode, timeout_s=60.0)
+        check_safety(fb, profile, cfg["cooldown_hours"], media_path.name)
+        ok = _verify_posted(fb, profile, cfg["cooldown_hours"], media_path.name, mode, timeout_s=60.0)
         if not ok:
             msg = "Da bam Dang nhung khong xac minh duoc bai da len -> can kiem tra tay"
             log(f"KHONG CHAC CHAN: {msg}")
-            emit_alert(profile, video_path.name, "uncertain", msg)
+            emit_alert(profile, media_path.name, "uncertain", msg)
             LOG_DIR.mkdir(parents=True, exist_ok=True)
-            save_shot(fb, LOG_DIR / f"uncertain_fb_personal_{video_path.stem}.png")
+            save_shot(fb, LOG_DIR / f"uncertain_fb_personal_{media_path.stem}.png")
             return EXIT_UNCERTAIN
 
         post_url = _extract_post_url(fb)
@@ -752,21 +779,21 @@ def run(
         return EXIT_OK
     except SafetyStop as exc:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
-        save_shot(fb, LOG_DIR / f"safety_fb_personal_{video_path.stem}.png")
+        save_shot(fb, LOG_DIR / f"safety_fb_personal_{media_path.stem}.png")
         if clicked:
             msg = f"Canh bao an toan SAU khi bam Dang (bai co the da len): {exc}"
             log(f"KHONG CHAC CHAN: {msg}")
-            emit_alert(profile, video_path.name, "uncertain", msg)
+            emit_alert(profile, media_path.name, "uncertain", msg)
             return EXIT_UNCERTAIN
         log(f"DUNG AN TOAN: {exc}")
         return EXIT_NOT_LOGGED_IN
     except Exception as exc:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
-        save_shot(fb, LOG_DIR / f"error_fb_personal_{video_path.stem}.png")
+        save_shot(fb, LOG_DIR / f"error_fb_personal_{media_path.stem}.png")
         if clicked:
             msg = f"Loi SAU khi bam Dang (bai co the da len): {exc}"
             log(f"KHONG CHAC CHAN: {msg}")
-            emit_alert(profile, video_path.name, "uncertain", msg)
+            emit_alert(profile, media_path.name, "uncertain", msg)
             return EXIT_UNCERTAIN
         log(f"LOI: {exc}")
         return EXIT_ERROR
@@ -780,26 +807,30 @@ def run(
 def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    ap = argparse.ArgumentParser(description="Tu dong dang video len trang ca nhan Facebook qua FoxProfile")
+    ap = argparse.ArgumentParser(description="Tu dong dang video hoac anh+chu len trang ca nhan Facebook qua FoxProfile")
     ap.add_argument("--profile", required=True, help="Ten profile FoxProfile")
-    ap.add_argument("--video", required=True, help="Duong dan file video")
+    media_grp = ap.add_mutually_exclusive_group(required=True)
+    media_grp.add_argument("--video", default="", help="Duong dan file video")
+    media_grp.add_argument("--image", default="", help="Duong dan file anh (anh + chu, mac dinh --mode feed)")
     ap.add_argument("--caption", default="", help="Noi dung caption + hashtag")
     ap.add_argument("--caption-file", default="", help="Doc caption tu file .txt (UTF-8)")
-    ap.add_argument("--mode", choices=("reels", "feed"), default=None, help="Che do dang: reels (mac dinh) hoac feed")
+    ap.add_argument("--mode", choices=("reels", "feed"), default=None, help="Che do dang: reels (video) hoac feed (video/anh)")
     ap.add_argument(
         "--privacy",
         choices=("only_me", "friends", "public"),
         default=None,
         help="Quyen rieng tu (mac dinh lay tu config, lan dau only_me)",
     )
-    ap.add_argument("--upload-wait", type=float, default=600.0, help="So giay cho video xu ly xong")
+    ap.add_argument("--upload-wait", type=float, default=600.0, help="So giay cho media xu ly xong")
     ap.add_argument("--dry-run", "--no-post", dest="dry_run", action="store_true", help="Chay thu, KHONG bam Dang")
     ap.add_argument("--skip-dryrun-check", action="store_true", help="Bo qua kiem tra marker dry-run (chi dung thu cong)")
     ap.add_argument("--keep-open", action="store_true", help="Khong dong profile sau khi xong")
     a = ap.parse_args()
 
     cfg = load_fb_personal_config(a.profile)
-    mode = a.mode or cfg["mode"]
+    image_path = Path(a.image) if a.image else None
+    video_path = Path(a.video) if a.video else None
+    mode = a.mode or ("feed" if image_path is not None else cfg["mode"])
     privacy = a.privacy or cfg["privacy"]
     caption = a.caption
     if a.caption_file:
@@ -808,7 +839,8 @@ def main() -> None:
     sys.exit(
         run(
             profile=a.profile,
-            video_path=Path(a.video),
+            video_path=video_path,
+            image_path=image_path,
             caption=caption,
             mode=mode,
             privacy=privacy,

@@ -96,6 +96,52 @@ CONTROL_FILE = DATA_DIR / "auto_post_control.json"
 STATUS_FILE = DATA_DIR / "auto_post_status.json"
 # Moi ket qua 1 dich (dang xong / loi / bo) 1 dong JSON; bot gui ve topic cua profile
 EVENTS_FILE = DATA_DIR / "auto_post_events.jsonl"
+DAILY_UPLOAD_FILE = DATA_DIR / "daily_upload_schedule.json"
+DAILY_SLOT_FILE = DATA_DIR / "daily_upload_slot.json"
+
+
+def daily_random_wait(now: datetime) -> tuple[datetime | None, str]:
+    """Neu bat daily_upload_schedule.json: moi ngay (gio host) random gio:phut:giay trong danh sach gio (vd [8, 9, 10])."""
+    try:
+        cfg = json.loads(DAILY_UPLOAD_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, ""
+    if not isinstance(cfg, dict) or not cfg.get("enabled"):
+        return None, ""
+    hours = sorted({int(h) for h in (cfg.get("hours") or []) if 0 <= int(h) <= 23})
+    if not hours:
+        return None, ""
+    day = now.strftime("%Y-%m-%d")
+    slot = {}
+    try:
+        slot = json.loads(DAILY_SLOT_FILE.read_text(encoding="utf-8"))
+        if not isinstance(slot, dict):
+            slot = {}
+    except (OSError, ValueError):
+        slot = {}
+    chosen = slot.get("hour")
+    minute = slot.get("minute")
+    second = slot.get("second")
+    if (
+        slot.get("day") != day
+        or chosen not in hours
+        or not isinstance(minute, int)
+        or not isinstance(second, int)
+        or not (0 <= minute <= 59 and 0 <= second <= 59)
+    ):
+        chosen = random.choice(hours)
+        minute = random.randint(0, 59)
+        second = random.randint(0, 59)
+        fb_safety.atomic_write_json(DAILY_SLOT_FILE, {"day": day, "hour": chosen, "minute": minute, "second": second})
+        log(f"Gio upload random hom nay ({day}, gio host): {chosen:02d}:{minute:02d}:{second:02d} (tu {hours})")
+    slot_dt = now.replace(hour=chosen, minute=minute, second=second, microsecond=0)
+    window_end = slot_dt + timedelta(hours=1)
+    if slot_dt <= now < window_end:
+        return None, ""
+    if now < slot_dt:
+        return slot_dt, f"cho gio upload random hom nay {chosen:02d}:{minute:02d}:{second:02d} (gio host)"
+    tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=1, second=0, microsecond=0)
+    return tomorrow, f"da qua gio upload random hom nay {chosen:02d}:{minute:02d}:{second:02d} (gio host)"
 EVENTS_MAX_BYTES = 512 << 10
 
 
@@ -1164,8 +1210,10 @@ def process_profile(profile: dict, state: dict, dry: bool, retry: bool = False) 
             entry_map = mapped(holder)  # gioi han, khung gio, cach toi thieu: cua profile giu kenh
             keys = [f"fb_personal:{holder.lower()}"] if platform == "fb_personal" else post_routes.history_keys(platform, dest["keys"])
             # Khung gio dang + gioi han bai moi ngay (Bang dang bai): chua toi luot thi hen lai, khong tinh lan loi
-            wait_until = None
-            if platform == "fb_personal":
+            wait_until, why = daily_random_wait(now)
+            if wait_until:
+                pass
+            elif platform == "fb_personal":
                 now_fb = _now_for_platform("fb_personal")
                 fb_cfg = fb_personal_post.load_fb_personal_config(holder)
                 fb_wins = windows(fb_cfg.get("hours")) or entry_map["hours"]
@@ -1316,6 +1364,8 @@ def process_profile(profile: dict, state: dict, dry: bool, retry: bool = False) 
             finish(item, ok=all(t["status"] == "done" for t in entry.values()))
             pstate.pop(item.name, None)
             save_state(state)
+        elif not tried:
+            continue  # cac dich con lai dang hoan -> xet video ke tiep, khong de nghen hang doi
         return  # moi vong chi xu ly 1 bai / profile, de profile khac khong phai cho lau
 
 

@@ -85,6 +85,11 @@ import queue_dirs  # noqa: E402  (hang doi dang: o chinh E: / o du phong D:, que
 import queue_watch  # noqa: E402  (canh o hang doi, tu chuyen sang o du phong)
 import topic_trial  # noqa: E402  (thu chu de: Muse tu chon chu de, 5 video / ngay, cham sau 1 ngay)
 import channel_plan  # noqa: E402  (ke hoach kenh: Muse doc lap de xuat kenh / chu de, bot theo doi tien do)
+import reference_sources  # noqa: E402  (nguon video tham khao hang ngay tu YouTube/TikTok/Facebook)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from social_manager import SocialOrchestrator  # noqa: E402
+from social_manager.telegram_ui import SOCIAL_COMMANDS, register_telegram_handlers  # noqa: E402
+sm_orch = SocialOrchestrator()
 import browser_keeper  # noqa: E402  (tat trinh duyet Muse ranh lau, mo lai khi co viec, khoi dong lai dinh ky)
 import auto_review  # noqa: E402  (tu duyet dang theo chu de / tag khi diem bot dat nguong, /tuduyet)
 import video_names  # noqa: E402  (quy tac dat ten video theo tieu de: chong dang trung, ban sua thay ban cu)
@@ -846,6 +851,8 @@ def profile_worker(work):
                 run_plan_reset(job)
             elif job["kind"] == "plan_send":
                 run_plan_send(job)
+            elif job["kind"] == "ref_send":
+                run_ref_send(job)
             elif job["kind"] == "post_kit":
                 run_post_kit(job)
             elif job["kind"] == "engage_ask":
@@ -1110,6 +1117,10 @@ def send_reply(fox, msg, target, key, chat=None):
         plan_take_text(key, msg.get("text") or "")
     except Exception:
         logger.exception(f"{key}: loi doc ke hoach kenh")
+    try:
+        character_take_text(key, msg)
+    except Exception:
+        logger.exception(f"{key}: loi doc mo ta nhan vat co dinh")
     try:
         engage_take_text(key, msg.get("text") or "")
     except Exception:
@@ -4174,7 +4185,9 @@ def run_trial_send(job):
         if not muse_free(chat, st):
             return
         seen = set()
-        ok, result = muse_sync.send(chat, job["text"], seen=seen)
+        char_files = profile_character_files(profile) if what == "video" else []
+        send_kw = {"seen": seen, **({"files": char_files} if char_files else {})}
+        ok, result = muse_sync.send(chat, job["text"], **send_kw)
         logger.info(f"Thu chu de {profile}: gui {what}: {result}")
         if not ok:
             return
@@ -4461,8 +4474,11 @@ def trial_tick_profile(profile, rec, cfg, chat):
                 done_titles += [re.sub(r"^duyet\d+_", "", f) for f in (b.get("files") or []) + (b.get("dropped_dup") or [])]
         done_titles = list(dict.fromkeys(t for t in done_titles if t))
         idea = ideas[len(done_titles) % len(ideas)] if ideas else ""
+        char_rec = profile_character(profile)
+        char_files = profile_character_files(profile)
         trial_send_job(chat, profile, "video", topic_trial.video_prompt(profile, rec["topic"], len(got) + 1, per_day,
-                                                                        done_titles, idea, batch["day"]))
+                                                                        done_titles, idea, batch["day"],
+                                                                        character=char_rec, has_char_files=bool(char_files)))
     elif act == "nudge":
         trial_send_job(chat, profile, "nudge", topic_trial.nudge_prompt(len(got) + 1, per_day, rec["topic"]))
     elif act == "skip":
@@ -4677,7 +4693,9 @@ def run_plan_send(job):
         if not muse_free(chat, st):
             return
         seen = set()
-        ok, result = muse_sync.send(chat, job["text"], seen=seen)
+        char_files = profile_character_files(profile) if what == "video" else []
+        send_kw = {"seen": seen, **({"files": char_files} if char_files else {})}
+        ok, result = muse_sync.send(chat, job["text"], **send_kw)
         logger.info(f"Ke hoach kenh {profile}: gui {what}: {result}")
         if not ok:
             return
@@ -4694,6 +4712,73 @@ def run_plan_send(job):
             plan_update(profile, nudged)
     finally:
         plan_inflight.discard(f"{profile}:send")
+
+
+# --- nhan vat co dinh theo profile (che do doc lap, dong bo moi ngay) ---
+
+NHANVAT_RE = re.compile(r"(?im)^NHANVAT\s*:\s*(.+)$")
+
+
+def profile_character(profile):
+    return dict((load_state().get("profile_characters") or {}).get(profile) or {})
+
+
+def _char_profile_dir(profile):
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(profile or "default")).strip("_") or "default"
+    return char_dir() / safe
+
+
+def profile_character_files(profile):
+    rec = profile_character(profile)
+    out = []
+    for f in rec.get("files") or []:
+        p = Path(f)
+        if p.is_file() and p.suffix.lower() in IMAGE_EXT and str(p) not in out:
+            out.append(str(p))
+    d = _char_profile_dir(profile)
+    if d.is_dir():
+        for p in sorted(d.iterdir()):
+            if p.is_file() and p.suffix.lower() in IMAGE_EXT and str(p) not in out:
+                out.append(str(p))
+    return out[:3]
+
+
+def save_profile_character(profile, description="", files=None):
+    def upd(s):
+        chars = s.setdefault("profile_characters", {})
+        cur = dict(chars.get(profile) or {})
+        if description:
+            cur["description"] = description.strip()[:800]
+        if files is not None:
+            cur["files"] = [str(f) for f in files[:3]]
+        cur["at"] = time.time()
+        chars[profile] = cur
+        return cur
+    return update_state(upd)
+
+
+def character_take_text(profile, msg):
+    text = (msg or {}).get("text") or ""
+    m = NHANVAT_RE.search(text)
+    if not m:
+        return
+    desc = m.group(1).strip()
+    if not desc:
+        return
+    saved_files = []
+    for item in (msg or {}).get("media") or []:
+        src = Path(item.get("path") or "") if isinstance(item, dict) else Path(str(item))
+        if src.is_file() and src.suffix.lower() in IMAGE_EXT:
+            d = _char_profile_dir(profile)
+            d.mkdir(parents=True, exist_ok=True)
+            dst = d / src.name
+            if not dst.exists():
+                shutil.copy2(src, dst)
+            saved_files.append(str(dst))
+    existing = profile_character_files(profile)
+    merged = list(dict.fromkeys(saved_files + existing))[:3]
+    save_profile_character(profile, description=desc, files=merged if merged else None)
+    logger.info(f"{profile}: da luu nhan vat co dinh ({len(merged)} anh): {desc[:80]!r}")
 
 
 # --- doc tin Muse: de xuat ke hoach / de xuat doi nhan dien ---
@@ -5008,7 +5093,10 @@ def plan_tick_profile(profile, rec, cfg, chat):
         done = channel_plan.done_titles(rec, item["channel"])
         ideas = item.get("ideas") or []
         idea = ideas[len(done) % len(ideas)] if ideas else ""
-        plan_send_job(chat, profile, "video", channel_plan.video_prompt(profile, item, n, done, idea),
+        char_rec = profile_character(profile)
+        char_files = profile_character_files(profile)
+        plan_send_job(chat, profile, "video", channel_plan.video_prompt(profile, item, n, done, idea,
+                                                                        character=char_rec, has_char_files=bool(char_files)),
                       {"channel": item["channel"], "label": item["label"], "topic": item["topic"], "n": n,
                        "per_day": item["per_day"]})
     elif act == "nudge" and chat:
@@ -5026,6 +5114,128 @@ def plan_tick_profile(profile, rec, cfg, chat):
         plan_log(profile, f"⏭ Video {pend.get('n', '?')}/{pend.get('per_day', '?')} cho "
                           f"{html.escape(pend.get('label', ''))} chờ quá "
                           f"{channel_plan.VIDEO_GIVEUP_SECONDS // 3600} giờ: bỏ qua, nhờ video tiếp.")
+
+
+ref_inflight = set()
+
+
+def ref_record(profile):
+    return dict((load_state().get("reference_sources") or {}).get(profile) or {})
+
+
+def ref_update(profile, fn):
+    def upd(s):
+        rec = dict((s.setdefault("reference_sources", {})).get(profile) or {})
+        fn(rec)
+        s["reference_sources"][profile] = rec
+        return rec
+    return update_state(upd)
+
+
+def ref_auto_publish_active(profile):
+    rec = ref_record(profile)
+    return bool(rec.get("urls")) and bool(rec.get("auto_publish", True))
+
+
+def ref_auto_approve(rid, rec, video):
+    profile = video.parent.name
+    label = rec.get("name") or video.name
+    post_kit.review_path(video).unlink(missing_ok=True)
+    review_set(rid, status="duyet", decided="auto_ref")
+    post_control.request_retry(profile)
+    day = reference_sources.today()
+    def done(r):
+        if r.get("last_day") != day:
+            r["last_day"], r["done_today"] = day, 0
+        r["done_today"] = int(r.get("done_today") or 0) + 1
+        r["pending"] = None
+    ref_update(profile, done)
+    logger.info(f"Nguon tham khao {profile}: tu duyet dang {label} ({rid})")
+    chat = review_chat(rec)
+    review_say({"profile": profile, "chat": chat},
+               f"🤖 Đã tự duyệt video mới từ nguồn tham khảo: <b>{html.escape(label)}</b> — AutoPost đang đăng lên các kênh.")
+
+
+def scan_reference_sources(chats):
+    now = time.time()
+    if not reference_sources.in_work_hours(now):
+        return
+    day = reference_sources.today(now)
+    by_profile = {c["profile"]: c for c in chats}
+    all_refs = load_state().get("reference_sources") or {}
+    for profile, rec in all_refs.items():
+        urls = rec.get("urls") or []
+        if not urls or profile not in by_profile or f"{profile}:ref" in ref_inflight:
+            continue
+        done_today = int(rec.get("done_today") or 0) if rec.get("last_day") == day else 0
+        per_day = int(rec.get("per_day") or 1)
+        if done_today >= per_day:
+            continue
+        pend = rec.get("pending")
+        if pend and now - float(pend.get("at") or now) < reference_sources.GIVEUP_SECONDS:
+            continue
+        chat = by_profile[profile]
+        ref_inflight.add(f"{profile}:ref")
+        put_job({"kind": "ref_send", "chat": chat, "profile": profile, "day": day, "team": chat.get("team")})
+
+
+def run_ref_send(job):
+    chat, profile, day = job["chat"], job["profile"], job["day"]
+    try:
+        st = muse_sync.status(muse_sync.chat_browser(chat))
+        if not muse_free(chat, st):
+            return
+        rec = ref_record(profile)
+        urls = rec.get("urls") or []
+        if not urls:
+            return
+        used_ids = rec.get("used_ids") or []
+        cursor = int(rec.get("cursor") or 0)
+        cand, next_cursor = reference_sources.pick_next_candidate(
+            urls, used_ids, cursor=cursor, limit=10,
+            cookie_fn=lambda: media_fetch.cookie_file(refresh=True, log=logger.info),
+        )
+        if not cand:
+            logger.info(f"Nguon tham khao {profile}: chua tim thay video moi chua dung trong {len(urls)} link")
+            ref_update(profile, lambda r: r.update(last_day=day, done_today=int(r.get("per_day") or 1)))
+            return
+        work_dir = UPLOAD_DIR / "ref_samples" / re.sub(r"[^A-Za-z0-9_.-]+", "_", profile)
+        cookiefile = None
+        if cand.get("platform") in ("tiktok", "facebook"):
+            try:
+                cookiefile = media_fetch.cookie_file(refresh=False, log=logger.info)
+            except Exception:
+                cookiefile = None
+        brief = reference_sources.fetch_reference_brief(cand, work_dir, cookiefile=cookiefile, download_sample=True)
+        topics = source_topics(profile)
+        topic = topics[0] if topics else ""
+        _, labels = review_targets(profile)
+        channels_label = ", ".join(labels) if labels else "các kênh hiện tại"
+        char_rec = profile_character(profile)
+        char_files = profile_character_files(profile)
+        prompt = reference_sources.build_reference_prompt(
+            profile, brief, topic=topic, channels_label=channels_label,
+            character=char_rec, has_char_files=bool(char_files),
+        )
+        attach = list(char_files)
+        if brief.get("sample_video"):
+            attach.append(str(brief["sample_video"]))
+        seen = set()
+        send_kw = {"seen": seen, **({"files": attach} if attach else {})}
+        ok, result = muse_sync.send(chat, prompt, **send_kw)
+        logger.info(f"Nguon tham khao {profile}: gui Muse ({cand['ref_id']}): {result}")
+        if not ok:
+            return
+        relay(chat, tg_target(chat["tg"]), seen)
+        def mark(r):
+            used = list(r.get("used_ids") or []) + [cand["ref_id"]]
+            r["used_ids"] = used[-reference_sources.MAX_USED_IDS:]
+            r["cursor"] = next_cursor
+            r["last_day"] = day
+            r["pending"] = {"ref_id": cand["ref_id"], "url": cand["url"], "at": time.time()}
+        ref_update(profile, mark)
+    finally:
+        ref_inflight.discard(f"{profile}:ref")
 
 
 def scan_channel_plans(chats):
@@ -5851,6 +6061,14 @@ def reconcile_loop():
             scan_channel_plans(chats)
         except Exception as e:
             logger.warning(f"Ke hoach kenh: {type(e).__name__}: {e}")
+        try:
+            scan_reference_sources(chats)
+        except Exception as e:
+            logger.warning(f"Nguon tham khao: {type(e).__name__}: {e}")
+        try:
+            sm_orch.run_due_tasks(limit=5)
+        except Exception as e:
+            logger.warning(f"Social Manager: {type(e).__name__}: {e}")
         try:
             scan_browsers(chats)
         except Exception as e:
@@ -8370,6 +8588,9 @@ def review_card_send(rid, video, key):
         rec["_keys"] = keys
         if trial_active(profile):  # thu chu de: bot QC roi tu duyet, khong gui the
             trial_approve(rid, rec, video)
+            return
+        if ref_auto_publish_active(profile):
+            ref_auto_approve(rid, rec, video)
             return
         auto_note = ""
         sc, why = None, ()
@@ -13583,6 +13804,9 @@ COMMANDS = [
     ("ketqua", "Xem ảnh/video kết quả 1 việc của đội Muse, vd /ketqua T8", "both"),
     ("allow_on", "Bật tự bấm Allow khi Muse xin quyền", "both"),
     ("allow_off", "Tắt tự bấm Allow khi Muse xin quyền", "both"),
+    ("nguon", "Nguồn video tham khảo hằng ngày (/nguon <link YouTube/TikTok/Facebook>, chay, xoa)", "group"),
+    ("nhanvat", "Khóa 1 nhân vật cố định hằng ngày (/nhanvat <mô tả> hoặc reply ảnh)", "group"),
+    *[(n, d, "both") for n, d in SOCIAL_COMMANDS],
 ]
 # Khung "What can this bot do?" (chat rieng trong, toi da 512 ky tu) va mo ta ngan o trang thong tin bot (toi da 120).
 BOT_DESCRIPTION = ("Muse2tele nối các tài khoản Muse (muse.ai) với một nhóm Telegram: mỗi profile FoxProfile có một "
@@ -14295,6 +14519,133 @@ def register_handlers():
         bot.reply_to(m, f"⏳ Đang gửi {len(files)} file của {tid}...")
         spawn(team_send_files, m, files, caption)
 
+    def _topic_profile(m):
+        if m.chat.id != group_id():
+            return None
+        t = topic_of(m)
+        if t is None:
+            return None
+        return next((p for p, tid in topics().items() if tid == t), None)
+
+    @bot.message_handler(commands=["nguon"])
+    @teamed
+    def _nguon(m):
+        if not is_admin(m.from_user):
+            bot.reply_to(m, "Chỉ chủ bot mới cấu hình nguồn tham khảo.")
+            return
+        profile = _topic_profile(m)
+        if not profile:
+            bot.reply_to(m, "Gõ /nguon trong topic của 1 profile để xem hoặc thêm link YouTube/TikTok/Facebook.")
+            return
+        arg = (m.text or "").partition(" ")[2].strip()
+        rec = ref_record(profile)
+        if not arg:
+            urls = rec.get("urls") or []
+            listing = "\n".join(f"{i}. {html.escape(u)}" for i, u in enumerate(urls, 1)) or "(chưa có link nào)"
+            day = reference_sources.today()
+            done_today = rec.get("done_today", 0) if rec.get("last_day") == day else 0
+            bot.reply_to(
+                m,
+                f"🎬 <b>Nguồn tham khảo hằng ngày ({html.escape(profile)})</b>\n"
+                f"• Hôm nay ({day}): {done_today}/{rec.get('per_day', 1)} video · Tự đăng: {'BẬT' if rec.get('auto_publish', True) else 'TẮT'}\n"
+                f"• Đã tham khảo: {len(rec.get('used_ids') or [])} video\n"
+                f"• Danh sách link:\n{listing}\n\n"
+                "Thêm link: <code>/nguon https://...</code>\n"
+                "Chạy ngay 1 lượt: <code>/nguon chay</code> · Xóa: <code>/nguon xoa 1</code> hoặc <code>/nguon xoa het</code>",
+                parse_mode="HTML",
+                link_preview_options=types.LinkPreviewOptions(is_disabled=True),
+            )
+            return
+        low = arg.lower()
+        if low in ("xoa het", "clear"):
+            ref_update(profile, lambda r: r.update(urls=[], pending=None))
+            bot.reply_to(m, f"Đã xóa toàn bộ link nguồn tham khảo của <b>{html.escape(profile)}</b>.", parse_mode="HTML")
+            return
+        if low.startswith("xoa "):
+            try:
+                idx = int(arg.split()[1]) - 1
+            except (IndexError, ValueError):
+                bot.reply_to(m, "Cú pháp: <code>/nguon xoa &lt;số thứ tự&gt;</code>", parse_mode="HTML")
+                return
+            urls = list(rec.get("urls") or [])
+            if not (0 <= idx < len(urls)):
+                bot.reply_to(m, "Số thứ tự không hợp lệ.")
+                return
+            removed = urls.pop(idx)
+            ref_update(profile, lambda r: r.update(urls=urls))
+            bot.reply_to(m, f"Đã xóa nguồn: {html.escape(removed)}", parse_mode="HTML")
+            return
+        if low in ("chay", "run", "now"):
+            if not (rec.get("urls") or []):
+                bot.reply_to(m, "Chưa có link nguồn nào. Thêm bằng <code>/nguon https://...</code> trước.", parse_mode="HTML")
+                return
+            ref_update(profile, lambda r: r.update(last_day="", done_today=0, pending=None))
+            bot.reply_to(m, f"⏳ Đang lấy 1 video tham khảo mới cho <b>{html.escape(profile)}</b>...", parse_mode="HTML")
+            return
+        new_urls = reference_sources.extract_urls(arg)
+        if not new_urls:
+            bot.reply_to(m, "Không tìm thấy link http/https hợp lệ. Ví dụ: <code>/nguon https://www.youtube.com/@...</code>", parse_mode="HTML")
+            return
+        merged = list(dict.fromkeys(list(rec.get("urls") or []) + new_urls))
+        ref_update(profile, lambda r: r.update(urls=merged, auto_publish=True, per_day=r.get("per_day") or 1))
+        bot.reply_to(
+            m,
+            f"✅ Đã lưu {len(new_urls)} link mới (tổng {len(merged)} nguồn) cho <b>{html.escape(profile)}</b>.\n"
+            "Mỗi ngày bot sẽ tự tham khảo 1 video chưa dùng để tạo video mới với nhân vật cố định và tự đăng lên các kênh hiện tại. "
+            "Gõ <code>/nguon chay</code> nếu muốn chạy ngay bây giờ.",
+            parse_mode="HTML",
+        )
+
+    @bot.message_handler(commands=["nhanvat"])
+    @bot.message_handler(content_types=["photo"], func=lambda m: (m.caption or "").strip().lower().startswith("/nhanvat"))
+    @teamed
+    def _nhanvat(m):
+        if not is_admin(m.from_user):
+            bot.reply_to(m, "Chỉ chủ bot mới đổi nhân vật cố định.")
+            return
+        profile = _topic_profile(m)
+        if not profile:
+            bot.reply_to(m, "Gõ /nhanvat trong topic của 1 profile để xem hoặc đặt nhân vật cố định.")
+            return
+        arg = (m.text or m.caption or "").partition(" ")[2].strip()
+        if arg.lower() in ("xoa", "clear", "reset"):
+            update_state(lambda s: (s.get("profile_characters") or {}).pop(profile, None))
+            bot.reply_to(m, f"Đã xóa mô tả nhân vật cố định của <b>{html.escape(profile)}</b>.", parse_mode="HTML")
+            return
+        saved_files = []
+        photo_msg = m if getattr(m, "photo", None) else getattr(m, "reply_to_message", None)
+        if photo_msg and getattr(photo_msg, "photo", None):
+            try:
+                fi = bot.get_file(photo_msg.photo[-1].file_id)
+                raw = bot.download_file(fi.file_path)
+                d = _char_profile_dir(profile)
+                d.mkdir(parents=True, exist_ok=True)
+                dst = d / f"char_{int(time.time())}.jpg"
+                dst.write_bytes(raw)
+                saved_files.append(str(dst))
+            except Exception as e:
+                logger.warning(f"{profile}: khong tai duoc anh nhan vat tu Telegram: {e}")
+        if not arg and not saved_files:
+            rec = profile_character(profile)
+            files = profile_character_files(profile)
+            desc = rec.get("description") or "(chưa đặt)"
+            bot.reply_to(
+                m,
+                f"👤 Nhân vật cố định của <b>{html.escape(profile)}</b>:\n"
+                f"- Mô tả: {html.escape(desc)}\n"
+                f"- Ảnh tham chiếu: {len(files)} ảnh\n\n"
+                "Đặt mới: <code>/nhanvat Mô tả ngoại hình, trang phục, giọng đọc</code> (hoặc reply vào ảnh rồi gõ /nhanvat ...). Xóa: <code>/nhanvat xoa</code>.",
+                parse_mode="HTML",
+            )
+            return
+        merged = list(dict.fromkeys(saved_files + profile_character_files(profile)))[:3]
+        save_profile_character(profile, description=arg, files=merged if merged else None)
+        bot.reply_to(
+            m,
+            f"✅ Đã lưu nhân vật cố định cho <b>{html.escape(profile)}</b> ({len(merged)} ảnh tham chiếu).",
+            parse_mode="HTML",
+        )
+
     @bot.message_handler(commands=["gan"])
     @teamed
     def _gan(m):
@@ -14353,6 +14704,8 @@ def register_handlers():
                 bot.reply_to(m, "ℹ️ Topic này không gắn với profile nào. Hãy nhắn trong topic mang tên profile.")
             return
         enqueue(m, chat, (m.text or m.caption or "").strip())
+
+    register_telegram_handlers(bot, sm_orch, is_admin, types)
 
     @bot.callback_query_handler(func=lambda c: True)
     @teamed

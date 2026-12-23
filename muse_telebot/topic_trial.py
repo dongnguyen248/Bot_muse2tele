@@ -254,12 +254,14 @@ def next_action(batch: dict, got: int, per_day: int, muse_idle: bool, now: float
 
 
 def video_prompt(profile: str, topic: dict, n: int, per_day: int, done_titles: list[str], idea: str = "",
-                 day: str = "") -> str:
+                 day: str = "", character: dict | None = None, has_char_files: bool = False) -> str:
+    import channel_plan
     made = "\n".join(f"- {t}" for t in done_titles[-12:])
     when = "hôm nay" if not day or day == today() else "cho ngày " + "/".join(reversed(day.split("-")[1:]))
     return (
         f"[Thử chủ đề] Video {n}/{per_day} {when} — chủ đề: {topic.get('topic')}.\n"
         f"Dạng: {topic.get('format') or '-'}. Khán giả: {topic.get('audience') or '-'}. Hook: {topic.get('hook') or '-'}.\n"
+        + channel_plan.character_block(character, has_files=has_char_files)
         + (f"Ý tưởng gợi ý cho video này: {idea}\n" if idea else "")
         + (f"Các video đã làm (KHÔNG lặp lại ý / tiêu đề):\n{made}\n" if made else "")
         + "\nLàm 1 video MỚI, hoàn chỉnh:\n"
