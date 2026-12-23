@@ -47,6 +47,8 @@ def register_telegram_handlers(
     orch: SocialOrchestrator,
     is_admin_fn: Callable[[Any], bool],
     types_mod: Any,
+    *,
+    include_analytics_legacy: bool = True,
 ) -> None:
     """Attach all /social, comment, community, and analytics commands to an existing TeleBot instance."""
 
@@ -284,10 +286,16 @@ def register_telegram_handlers(
         r = len(orch.store.list_engagement_queue(status="rejected", limit=200))
         bot.reply_to(m, f"🤝 Engagement: chờ duyệt={p}, đã duyệt (sẵn sàng đăng tay)={a}, bỏ={r}")
 
-    @bot.message_handler(commands=["analytics", "growth_report"])
-    def _growth(m: Any) -> None:
-        if _guard(m):
-            bot.reply_to(m, html.escape(orch.growth.growth_report_text())[:3900], parse_mode="HTML")
+    if include_analytics_legacy:
+        @bot.message_handler(commands=["analytics", "growth_report"])
+        def _growth(m: Any) -> None:
+            if _guard(m):
+                bot.reply_to(m, html.escape(orch.growth.growth_report_text())[:3900], parse_mode="HTML")
+    else:
+        @bot.message_handler(commands=["growth_report"])
+        def _growth_only(m: Any) -> None:
+            if _guard(m):
+                bot.reply_to(m, html.escape(orch.growth.growth_report_text())[:3900], parse_mode="HTML")
 
     @bot.message_handler(commands=["top_content"])
     def _top(m: Any) -> None:
@@ -311,10 +319,11 @@ def register_telegram_handlers(
         if _guard(m):
             bot.reply_to(m, html.escape(orch.audience.insights_text())[:3900], parse_mode="HTML")
 
-    @bot.message_handler(commands=["daily_report"])
-    def _daily(m: Any) -> None:
-        if _guard(m):
-            bot.reply_to(m, html.escape(orch.daily_report_text())[:3900], parse_mode="HTML")
+    if include_analytics_legacy:
+        @bot.message_handler(commands=["daily_report"])
+        def _daily(m: Any) -> None:
+            if _guard(m):
+                bot.reply_to(m, html.escape(orch.daily_report_text())[:3900], parse_mode="HTML")
 
     @bot.callback_query_handler(func=lambda c: bool((c.data or "").startswith(CALLBACK_PREFIX)))
     def _sm_callback(c: Any) -> None:
