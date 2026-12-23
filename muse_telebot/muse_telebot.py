@@ -88,7 +88,8 @@ import channel_plan  # noqa: E402  (ke hoach kenh: Muse doc lap de xuat kenh / c
 import reference_sources  # noqa: E402  (nguon video tham khao hang ngay tu YouTube/TikTok/Facebook)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from social_manager.telegram_ui import SOCIAL_COMMANDS  # noqa: E402
-from social_manager.unified_orchestrator import UnifiedChannelManager  # noqa: E402
+from social_manager.unified_orchestrator import StageDOrchestratorLoop, UnifiedChannelManager  # noqa: E402
+from social_manager.muse_dispatch import MuseDispatchAdapter  # noqa: E402
 from social_manager.channel_manager_telegram import (  # noqa: E402
     CHANNEL_MANAGER_COMMANDS,
     PUBLISHING_COMMANDS,
@@ -102,6 +103,7 @@ cm_config = load_channel_manager_config(_CM_CFG_PATH)
 channel_manager = UnifiedChannelManager()
 sm_orch = channel_manager.social
 daily_mgmt_scheduler: DailyManagementReportScheduler | None = None
+stage_d_loop: StageDOrchestratorLoop | None = None
 import browser_keeper  # noqa: E402  (tat trinh duyet Muse ranh lau, mo lai khi co viec, khoi dong lai dinh ky)
 import auto_review  # noqa: E402  (tu duyet dang theo chu de / tag khi diem bot dat nguong, /tuduyet)
 import video_names  # noqa: E402  (quy tac dat ten video theo tieu de: chong dang trung, ban sua thay ban cu)
@@ -15019,8 +15021,9 @@ def main():
     threading.Thread(target=muse_auto.loop,
                      args=(lambda: [c["profile"] for c in mapped_chats()], lambda p, ctx: logger.info(f"Auto Allow ({p}): {ctx[:300]}")),
                      daemon=True).start()
-    global daily_mgmt_scheduler
+    global daily_mgmt_scheduler, stage_d_loop
     daily_mgmt_scheduler = None
+    stage_d_loop = None
     if cm_config.get("daily_report_scheduler_enabled") and cm_config.get("analytics_enabled"):
         try:
             def _send_mgmt_chunk(chunk_html: str) -> bool:
@@ -15043,12 +15046,42 @@ def main():
             logger.exception("DailyManagementReportScheduler failed to start; continuing bot polling.")
     else:
         logger.info("DailyManagementReportScheduler disabled (flag=False).")
+    if (
+        cm_config.get("video_automation_enabled")
+        and cm_config.get("content_strategy_enabled")
+        and channel_manager.get_owner() == "channel_manager"
+    ):
+        try:
+            _muse_adapter = MuseDispatchAdapter(
+                chat_lookup_fn=lambda p: next((c for c in mapped_chats() if c.get("profile") == p), None),
+                muse_send_fn=muse_sync.send,
+                character_fn=profile_character,
+                character_files_fn=profile_character_files,
+                relay_fn=lambda c, seen: relay(c, tg_target(c["tg"]), seen),
+            )
+            _sd_loop = StageDOrchestratorLoop(
+                channel_manager,
+                _resolve_cm_profile(),
+                config=cm_config,
+                dispatch_fn=_muse_adapter,
+            )
+            if _sd_loop.start():
+                stage_d_loop = _sd_loop
+                logger.info("StageDOrchestratorLoop started (profile=%s).", _sd_loop.profile)
+        except Exception:
+            stage_d_loop = None
+            logger.exception("StageDOrchestratorLoop failed to start; continuing bot polling.")
+    else:
+        logger.info("StageDOrchestratorLoop disabled (video_automation_enabled=%s, owner=%s).",
+                    bool(cm_config.get("video_automation_enabled")), channel_manager.get_owner())
     if not admin_id():
         print(f"\n>>> Mo Telegram, tim @{me.username} va gui /start de bat dau cau hinh. <<<\n")
     logger.info(f"Bot @{me.username} da chay.")
     try:
         bot.infinity_polling(timeout=30, long_polling_timeout=30)
     finally:
+        if stage_d_loop is not None:
+            stage_d_loop.stop(timeout=5.0)
         if daily_mgmt_scheduler is not None:
             daily_mgmt_scheduler.stop(timeout=5.0)
 
