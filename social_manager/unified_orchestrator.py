@@ -37,100 +37,12 @@ from .muse_dispatch import is_draft_media
 from .orchestrator import SocialOrchestrator
 from .publishing_manager import PublishingManager
 from .source_manager import SourceManager
+from .video_qa import ALLOWED_VIDEO_EXTS, probe_video_metadata, validate_video_qa
 
 logger = logging.getLogger(__name__)
 OWNERSHIP_KEY = "orchestrator_owner"
 EPOCH_KEY = "orchestrator_epoch"
-ALLOWED_VIDEO_EXTS = frozenset({".mp4", ".mov", ".mkv", ".webm"})
-
-
-def _probe_video_info(path: Path) -> dict[str, Any] | None:
-    """Runs ffprobe (if installed) to inspect duration, codecs, resolution, and audio presence."""
-    import shutil
-    import subprocess
-
-    ffprobe = shutil.which("ffprobe")
-    if not ffprobe:
-        return None
-    try:
-        proc = subprocess.run(
-            [ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            shell=False,
-        )
-        if proc.returncode != 0 or not (proc.stdout or "").strip():
-            return {"error": f"ffprobe_exit_{proc.returncode}"}
-        data = json.loads(proc.stdout)
-        fmt = data.get("format") or {}
-        streams = data.get("streams") or []
-        v_streams = [s for s in streams if s.get("codec_type") == "video"]
-        a_streams = [s for s in streams if s.get("codec_type") == "audio"]
-        dur = float(fmt.get("duration") or (v_streams[0].get("duration") if v_streams else 0) or 0)
-        return {
-            "duration": dur,
-            "has_video": bool(v_streams),
-            "has_audio": bool(a_streams),
-            "width": int((v_streams[0].get("width") if v_streams else 0) or 0),
-            "height": int((v_streams[0].get("height") if v_streams else 0) or 0),
-            "codec": str((v_streams[0].get("codec_name") if v_streams else "") or ""),
-        }
-    except Exception as exc:
-        return {"error": f"ffprobe_error:{type(exc).__name__}"}
-
-
-def validate_video_qa(
-    video_path: str | Path,
-    *,
-    min_bytes: int = 1024,
-    allowed_exts: frozenset[str] = ALLOWED_VIDEO_EXTS,
-    min_duration_seconds: float = DEFAULT_MIN_DURATION_SECONDS,
-    max_duration_seconds: float = DEFAULT_MAX_DURATION_SECONDS,
-    require_audio: bool = True,
-    probe_fn: Callable[[Path], dict[str, Any] | None] | None = None,
-) -> tuple[bool, str]:
-    """Fail-closed pre-publishing video QA gate (Stage D / D.8 30s standard)."""
-    raw = str(video_path or "").strip()
-    if not raw:
-        return False, "qa_missing_path"
-    p = Path(raw)
-    if not p.is_file():
-        return False, f"qa_file_not_found:{p.name}"
-    if is_draft_media(p.name):
-        return False, f"qa_draft_not_allowed:{p.name}"
-    if p.suffix.lower() not in allowed_exts:
-        return False, f"qa_unsupported_ext:{p.suffix}"
-    try:
-        sz = p.stat().st_size
-    except OSError as exc:
-        return False, f"qa_stat_error:{exc}"
-    if sz < min_bytes:
-        return False, f"qa_file_too_small:{sz}"
-    try:
-        with p.open("rb") as fh:
-            if not fh.read(min(16, sz)):
-                return False, "qa_unreadable"
-    except OSError as exc:
-        return False, f"qa_read_error:{exc}"
-
-    info = probe_fn(p) if probe_fn is not None else _probe_video_info(p)
-    if info is not None:
-        if info.get("error"):
-            return False, f"qa_decode_error:{info['error']}"
-        if "has_video" in info and not info["has_video"]:
-            return False, "qa_missing_video_stream"
-        if require_audio and not info.get("has_audio"):
-            return False, "qa_missing_audio_stream"
-        dur = float(info.get("duration") or 0)
-        if dur <= 0:
-            return False, f"qa_invalid_duration:{dur}"
-        if dur < float(min_duration_seconds):
-            return False, f"qa_duration_too_short:{dur:.1f}s<{min_duration_seconds}s"
-        if dur > float(max_duration_seconds):
-            return False, f"qa_duration_too_long:{dur:.1f}s>{max_duration_seconds}s"
-        return True, f"qa_ok:{sz}_bytes:{dur:.1f}s"
-    return True, f"qa_ok_no_ffprobe:{sz}_bytes"
+_probe_video_info = probe_video_metadata
 
 LEASE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS orchestrator_leases (
@@ -331,7 +243,7 @@ class UnifiedChannelManager:
             job = self.strategy.dispatch_next(dispatch_fn) or job
 
         if video_path and job["status"] in ("dispatched", "running", "pending"):
-            job = self.strategy.record_generation_result(job["id"], video_path=video_path, qa_fn=qa_fn) or job
+            job = self.strategy.record_generation_result(job["id"], video_path=video_path, qa_fn=qa_fn or validate_video_qa) or job
 
         pub_results: dict[str, dict[str, Any]] = {}
         if publish_fn is not None and job["status"] == "completed" and job["qa_status"] == "passed":
