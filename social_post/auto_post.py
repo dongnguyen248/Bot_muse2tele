@@ -1369,7 +1369,41 @@ def process_profile(profile: dict, state: dict, dry: bool, retry: bool = False) 
         return  # moi vong chi xu ly 1 bai / profile, de profile khac khong phai cho lau
 
 
+SOCIAL_MANAGER_DB = BASE_DIR.parent / "social_manager" / "data" / "social_manager.db"
+
+
+def _legacy_owns_scheduler(db_path: Path | None = None) -> bool:
+    """PR6-H1 shared ownership check: legacy auto_post skips work when owner != 'legacy'.
+    Missing DB / missing key preserves legacy ownership; corrupt DB fails closed (False).
+    """
+    p = db_path if db_path is not None else SOCIAL_MANAGER_DB
+    if not p.is_file():
+        return True
+    try:
+        import sqlite3
+        conn = sqlite3.connect(str(p), timeout=10.0)
+        try:
+            conn.execute("PRAGMA busy_timeout=15000;")
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").fetchone():
+                return True
+            row = conn.execute("SELECT value FROM settings WHERE key='orchestrator_owner'").fetchone()
+            if not row:
+                return True
+            val = str(json.loads(row[0]) or "").strip().lower()
+            if val == "legacy":
+                return True
+            log(f"orchestrator_owner='{val}' -> legacy auto_post tam nhuong quyen")
+            return False
+        finally:
+            conn.close()
+    except Exception as e:
+        log(f"CANH BAO: khong doc duoc orchestrator_owner ({e}) -> fail-closed")
+        return False
+
+
 def scan(dry: bool) -> None:
+    if not _legacy_owns_scheduler():
+        return
     try:
         profiles = enabled_profiles()
     except (requests.RequestException, ValueError, KeyError) as e:

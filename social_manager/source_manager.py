@@ -17,11 +17,13 @@ Design guarantees:
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import re
 import socket
 import sqlite3
+import ssl
 import threading
 import urllib.error
 import urllib.parse
@@ -50,6 +52,8 @@ KEEP_PARAMS_BY_PLATFORM: dict[str, frozenset[str]] = {
 }
 
 ALLOWED_SCHEMES = frozenset({"http", "https"})
+ALLOWED_PORTS = frozenset({80, 443})
+SHORT_DOMAINS = frozenset({"vm.tiktok.com", "vt.tiktok.com", "fb.watch"})
 MAX_REDIRECTS = 3
 MAX_FETCH_BYTES = 64 * 1024
 DEFAULT_TIMEOUT = 5.0
@@ -108,6 +112,8 @@ def detect_platform(url: str) -> str:
 
 
 def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return _is_forbidden_ip(ip_obj.ipv4_mapped)
     return (
         ip_obj.is_private
         or ip_obj.is_loopback
@@ -116,6 +122,36 @@ def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> b
         or ip_obj.is_reserved
         or ip_obj.is_unspecified
     )
+
+
+def is_short_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(url or "").hostname or "").lower()
+    except ValueError:
+        return False
+    return host in SHORT_DOMAINS
+
+
+def _resolve_and_validate_ips(host: str, port: int) -> tuple[list[str], str]:
+    """Resolves DNS once and validates EVERY returned IP (including IPv4-mapped IPv6)."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return [], "dns_resolution_failed"
+    ips: list[str] = []
+    for info in infos:
+        addr = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if _is_forbidden_ip(ip_obj):
+            return [], "ssrf_resolved_private_ip_blocked"
+        if addr not in ips:
+            ips.append(addr)
+    if not ips:
+        return [], "dns_resolution_empty"
+    return ips, ""
 
 
 def validate_safe_url(url: str, *, resolve_dns: bool = False) -> tuple[bool, str]:
@@ -137,6 +173,12 @@ def validate_safe_url(url: str, *, resolve_dns: bool = False) -> tuple[bool, str
     host = (parsed.hostname or "").strip().lower()
     if not host:
         return False, "missing_hostname"
+    try:
+        port = parsed.port
+    except ValueError:
+        return False, "invalid_port"
+    if port is not None and port not in ALLOWED_PORTS:
+        return False, f"unsafe_port:{port}"
     if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
         return False, "ssrf_localhost_blocked"
     # Check direct IP literal
@@ -250,40 +292,86 @@ def normalize_url(url: str) -> str:
     return urllib.parse.urlunparse((scheme, netloc, path, "", query, ""))
 
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def __init__(self) -> None:
-        self.redirects = 0
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        self.redirects += 1
-        if self.redirects > MAX_REDIRECTS:
-            raise urllib.error.URLError("too_many_redirects")
-        ok, why = validate_safe_url(newurl, resolve_dns=True)
-        if not ok:
-            raise urllib.error.URLError(f"unsafe_redirect:{why}")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def safe_resolve_canonical_url(url: str, *, timeout: float = DEFAULT_TIMEOUT) -> tuple[str, str]:
+def _pinned_head_request(url: str, *, timeout: float = DEFAULT_TIMEOUT) -> tuple[int, str, str]:
     """
-    Level 3 safe redirect resolution (SSRF-guarded, max 3 redirects, timeout, size cap).
-    Returns `(canonical_url, error)`. Never raises on unsafe or failing remote hosts.
+    Performs ONE HTTP/HTTPS HEAD request connecting directly to the validated pinned IP
+    (eliminating DNS rebinding TOCTOU) while preserving Host header and TLS SNI.
+    Returns `(status_code, location_header, error)`.
     """
-    ok, why = validate_safe_url(url, resolve_dns=True)
-    if not ok:
-        return "", why
-    opener = urllib.request.build_opener(_SafeRedirectHandler())
-    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Muse2Tele/1.0"})
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    ips, err = _resolve_and_validate_ips(host, port)
+    if err or not ips:
+        return 0, "", err or "dns_resolution_failed"
+    pinned_ip = ips[0]
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    conn: http.client.HTTPConnection | None = None
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            _ = resp.read(MAX_FETCH_BYTES)
-            final_url = str(resp.geturl() or "")
-            f_ok, f_why = validate_safe_url(final_url, resolve_dns=False)
-            if not f_ok:
-                return "", f_why
-            return normalize_url(final_url), ""
+        if scheme == "https":
+            ctx = ssl.create_default_context()
+            raw_sock = socket.create_connection((pinned_ip, port), timeout=timeout)
+            try:
+                tls_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+            except Exception:
+                raw_sock.close()
+                raise
+            conn = http.client.HTTPSConnection(host, port=port, timeout=timeout, context=ctx)
+            conn.sock = tls_sock
+        else:
+            raw_sock = socket.create_connection((pinned_ip, port), timeout=timeout)
+            conn = http.client.HTTPConnection(host, port=port, timeout=timeout)
+            conn.sock = raw_sock
+        conn.request("HEAD", path, headers={"Host": host, "User-Agent": "Muse2Tele/1.0", "Connection": "close"})
+        resp = conn.getresponse()
+        _ = resp.read(MAX_FETCH_BYTES)
+        location = str(resp.getheader("Location") or "")
+        return int(resp.status), location, ""
     except Exception as exc:
-        return "", str(exc)[:160]
+        return 0, "", str(exc)[:160]
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def safe_resolve_canonical_url(
+    url: str,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    fetch_fn: Any = None,
+) -> tuple[str, str]:
+    """
+    Level 3 SSRF-safe redirect resolution using pinned-IP connections (M1).
+    Validates every redirect hop, caps redirects (3), timeout, and response size (64KB).
+    `fetch_fn` allows deterministic unit testing without real network calls.
+    """
+    current = (url or "").strip()
+    fetcher = fetch_fn or (lambda u: _pinned_head_request(u, timeout=timeout))
+    for hop in range(MAX_REDIRECTS + 1):
+        ok, why = validate_safe_url(current, resolve_dns=False)
+        if not ok:
+            return "", why
+        status, location, err = fetcher(current)
+        if err:
+            return "", err
+        if status in (301, 302, 303, 307, 308) and location:
+            if hop >= MAX_REDIRECTS:
+                return "", "too_many_redirects"
+            next_url = urllib.parse.urljoin(current, location)
+            n_ok, n_why = validate_safe_url(next_url, resolve_dns=False)
+            if not n_ok:
+                return "", f"unsafe_redirect:{n_why}"
+            current = next_url
+            continue
+        return normalize_url(current), ""
+    return "", "too_many_redirects"
 
 
 class SourceManager:
@@ -395,24 +483,41 @@ class SourceManager:
         duration: int | None = None,
         metadata: dict[str, Any] | None = None,
         resolve_redirects: bool = False,
+        fetch_fn: Any = None,
     ) -> dict[str, Any]:
         """
         Atomically validates, normalizes, checks duplicates across Levels 1-3,
         and inserts a new reference source. Never inserts duplicates under concurrency.
+        For known short domains (`vm.tiktok.com`, `vt.tiktok.com`, `fb.watch`),
+        resolves safely via pinned-IP redirect resolution; if unavailable, returns
+        `status="needs_manual_resolution"` instead of silently inserting an unresolved URL (M2).
         """
         ok, why = validate_safe_url(url)
         if not ok:
-            return {"ok": False, "created": False, "error": why, "source": None, "reason": why}
+            return {"ok": False, "created": False, "status": "rejected", "error": why, "source": None, "reason": why}
         plat = detect_platform(url)
         norm = normalize_url(url)
         cid = extract_platform_content_id(url, plat)
         can = normalize_url(canonical_url) if canonical_url else ""
-        if resolve_redirects and not can:
-            resolved, _err = safe_resolve_canonical_url(url)
+        if (resolve_redirects or is_short_url(url)) and not can:
+            resolved, r_err = safe_resolve_canonical_url(url, fetch_fn=fetch_fn)
             if resolved:
                 can = resolved
-                if not cid:
-                    cid = extract_platform_content_id(resolved, detect_platform(resolved))
+                r_plat = detect_platform(resolved)
+                r_cid = extract_platform_content_id(resolved, r_plat)
+                if r_cid:
+                    plat = r_plat
+                    cid = r_cid
+                    norm = normalize_url(resolved)
+            elif is_short_url(url):
+                return {
+                    "ok": False,
+                    "created": False,
+                    "status": "needs_manual_resolution",
+                    "error": r_err or "short_url_resolution_unavailable",
+                    "source": None,
+                    "reason": "needs_manual_resolution",
+                }
         ts = _now_iso()
 
         with self._immediate_tx() as conn:

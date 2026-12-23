@@ -19,6 +19,8 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+import json
+import sqlite3
 from typing import Any, Callable
 
 from .analytics import AnalyticsService
@@ -28,6 +30,39 @@ from .publishing_manager import PublishingManager
 from .source_manager import SourceManager
 
 OWNERSHIP_KEY = "orchestrator_owner"
+
+
+def read_orchestrator_owner(db_path: Path | str) -> str:
+    """
+    Read-only authoritative ownership check used by BOTH the legacy scheduler and
+    UnifiedChannelManager (H1).
+    - Missing DB file -> `"legacy"` (preserves existing installs before migration).
+    - Missing `orchestrator_owner` key -> `"legacy"`.
+    - Corrupt/unreadable DB or invalid value -> `"error"` (FAIL CLOSED — neither scheduler runs).
+    """
+    p = Path(db_path)
+    if not p.is_file():
+        return "legacy"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(p), timeout=10.0)
+        conn.execute("PRAGMA busy_timeout=15000;")
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'"
+        ).fetchone()
+        if not has_tbl:
+            return "legacy"
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (OWNERSHIP_KEY,)).fetchone()
+        if not row:
+            return "legacy"
+        val = json.loads(row[0])
+        val_s = str(val or "").strip().lower()
+        return val_s if val_s in ("legacy", "channel_manager") else "error"
+    except Exception:
+        return "error"
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 class UnifiedChannelManager:
@@ -46,15 +81,47 @@ class UnifiedChannelManager:
         self.analytics = AnalyticsService(db_path=db_path, social_data_dir=social_data_dir)
 
     def get_owner(self) -> str:
-        val = str(self.social.store.get_setting(OWNERSHIP_KEY, "legacy") or "legacy").strip().lower()
-        return val if val in ("legacy", "channel_manager") else "legacy"
+        return read_orchestrator_owner(self.social.store.db_path)
 
-    def set_owner(self, owner: str, actor: str = "admin") -> str:
+    def set_owner(self, owner: str, actor: str = "admin", *, allow_with_active: bool = False) -> str:
+        """
+        Atomic ownership transfer (BEGIN IMMEDIATE) checking active publishing/running jobs (H1).
+        Refuses transfer while a `publishing` job is active unless `allow_with_active=True`.
+        """
         val = (owner or "").strip().lower()
         if val not in ("legacy", "channel_manager"):
             raise ValueError("owner must be 'legacy' or 'channel_manager'")
-        self.social.store.set_setting(OWNERSHIP_KEY, val)
-        self.social.store.log_audit(actor, "set_orchestrator_owner", detail={"owner": val})
+        ts = datetime.now().isoformat(timespec="seconds")
+        with self.social.store._immediate_tx() as conn:
+            if not allow_with_active:
+                has_pub = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='publishing_jobs'"
+                ).fetchone()
+                if has_pub:
+                    active_pub = conn.execute(
+                        "SELECT COUNT(*) FROM publishing_jobs WHERE status='publishing'"
+                    ).fetchone()[0]
+                    if active_pub > 0:
+                        raise ValueError(f"active_publishing_jobs_present:{active_pub}")
+                if val == "channel_manager":
+                    has_cs = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='content_strategy_jobs'"
+                    ).fetchone()
+                    if has_cs:
+                        active_gen = conn.execute(
+                            "SELECT COUNT(*) FROM content_strategy_jobs WHERE status='running'"
+                        ).fetchone()[0]
+                        if active_gen > 0:
+                            raise ValueError(f"active_generation_jobs_present:{active_gen}")
+            conn.execute(
+                """INSERT INTO settings(key, value, updated_at) VALUES(?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                (OWNERSHIP_KEY, json.dumps(val), ts),
+            )
+            conn.execute(
+                "INSERT INTO audit_log(at, actor, account_id, action, detail) VALUES(?, ?, '', 'set_orchestrator_owner', ?)",
+                (ts, actor, json.dumps({"owner": val, "allow_with_active": allow_with_active})),
+            )
         return val
 
     def run_daily_cycle(

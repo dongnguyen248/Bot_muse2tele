@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import threading
 import time
 import weakref
@@ -31,8 +32,20 @@ from .analytics_telegram import _reply_html_chunks, split_html_message
 from .content_strategy import ContentStrategyScheduler
 from .content_strategy_telegram import format_job_summary
 from .orchestrator import SocialOrchestrator
+from .publishing_manager import PublishingManager
 from .source_manager import SourceManager, format_added_response, format_duplicate_response
 from .telegram_ui import register_telegram_handlers
+
+_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
+
+
+def _extract_urls(text: str) -> list[str]:
+    out: list[str] = []
+    for raw in _URL_RE.findall(text or ""):
+        u = raw.rstrip(".,);]")
+        if u and u not in out:
+            out.append(u)
+    return out
 
 DEFAULT_TZ = "Asia/Ho_Chi_Minh"
 DEFAULT_REPORT_TIME = "20:00"
@@ -335,6 +348,8 @@ def register_channel_manager_handlers(
     profile_name: str = "",
     config: dict[str, Any] | None = None,
     source_manager: SourceManager | None = None,
+    publishing_manager: PublishingManager | None = None,
+    run_reference_fn: Callable[[], str] | None = None,
     include_social_base: bool = True,
     register_help_alias: bool = False,
 ) -> list[str]:
@@ -614,27 +629,42 @@ def register_channel_manager_handlers(
         def _nguon(m: Any) -> None:
             if not _guard(m):
                 return
-            url = _arg(m)
-            if not url:
+            arg = _arg(m)
+            if not arg:
                 st = source_manager.stats()
                 _reply_html_chunks(
                     bot,
                     m,
                     html.escape(
                         f"Reference sources: active={st['active']}, inactive={st['inactive']}, usages={st['total_usages']}\n"
-                        "Usage: /nguon <url> | /nguon_list | /nguon_check <url> | /nguon_stats | /nguon_delete <id>"
+                        "Usage: /nguon <url...> | /nguon chay | /nguon_list | /nguon_check <url> | /nguon_stats | /nguon_delete <id>"
                     ),
                 )
                 return
-            res = source_manager.add_source(url)
-            if not res["ok"]:
-                _reply_html_chunks(bot, m, html.escape(f"ERROR: Invalid or unsafe URL ({res['error']})."))
+            if arg.lower() == "chay":
+                if run_reference_fn is None:
+                    bot.reply_to(m, "Bộ chạy nguồn tham khảo chưa được gắn.")
+                    return
+                orch.store.log_audit(str(m.from_user.id), "nguon_chay", profile_name, {})
+                msg = str(run_reference_fn() or "Đã kích hoạt chạy nguồn tham khảo.")
+                _reply_html_chunks(bot, m, html.escape(msg))
                 return
-            if res["created"]:
-                orch.store.log_audit(str(m.from_user.id), "nguon_add", profile_name, {"source_id": res["source"]["id"]})
-                _reply_html_chunks(bot, m, html.escape(format_added_response(res["source"])))
-            else:
-                _reply_html_chunks(bot, m, html.escape(format_duplicate_response(res["source"], res["reason"])))
+            urls = _extract_urls(arg)
+            if not urls:
+                _reply_html_chunks(bot, m, html.escape("ERROR: No valid http/https URL found."))
+                return
+            replies_out: list[str] = []
+            for u in urls:
+                res = source_manager.add_source(u)
+                if not res["ok"]:
+                    status_tag = res.get("status") or "rejected"
+                    replies_out.append(f"ERROR ({status_tag}): {u} — {res['error']}")
+                elif res["created"]:
+                    orch.store.log_audit(str(m.from_user.id), "nguon_add", profile_name, {"source_id": res["source"]["id"]})
+                    replies_out.append(format_added_response(res["source"]))
+                else:
+                    replies_out.append(format_duplicate_response(res["source"], res["reason"]))
+            _reply_html_chunks(bot, m, html.escape("\n\n".join(replies_out)))
 
         @_cmd(["nguon_list"])
         def _nguon_list(m: Any) -> None:
@@ -693,5 +723,71 @@ def register_channel_manager_handlers(
                 return
             orch.store.log_audit(str(m.from_user.id), "nguon_deactivate", profile_name, {"source_id": sid})
             bot.reply_to(m, f"✅ Đã tạm ngưng nguồn #{sid} (giữ lại lịch sử sử dụng).")
+
+    # ---------- PR6-M3 Publishing reconciliation commands ----------
+
+    if publishing_manager is not None:
+        @_cmd(["publishing_pending"])
+        def _pub_pending(m: Any) -> None:
+            if not _guard(m):
+                return
+            rows = publishing_manager.find_stale_publishing_jobs(stale_after_seconds=0)
+            if not rows:
+                bot.reply_to(m, "Không có job đăng bài nào đang kẹt hoặc uncertain.")
+                return
+            lines = [f"{r['publishing_job_id']} [{r['status']}] attempts={r['attempt_count']} {r['error_message'][:80]}" for r in rows[:20]]
+            _reply_html_chunks(bot, m, html.escape("\n".join(lines)))
+
+        @_cmd(["publishing_status"])
+        def _pub_status(m: Any) -> None:
+            if not _guard(m):
+                return
+            jid = _arg(m)
+            if not jid:
+                bot.reply_to(m, "Cú pháp: /publishing_status <publishing_job_id>")
+                return
+            row = publishing_manager.get_job(jid)
+            if not row:
+                bot.reply_to(m, f"Không tìm thấy job {html.escape(jid)}.")
+                return
+            txt = (
+                f"{row['publishing_job_id']}\n"
+                f"• Platform: {row['platform']} | Status: {row['status']} | Attempts: {row['attempt_count']}\n"
+                f"• URL: {row['published_url'] or 'N/A'}\n"
+                f"• Error: {row['error_message'] or 'none'}"
+            )
+            _reply_html_chunks(bot, m, html.escape(txt))
+
+        @_cmd(["publishing_resolve"])
+        def _pub_resolve(m: Any) -> None:
+            if not _guard(m):
+                return
+            parts = _arg(m).split(None, 2)
+            if len(parts) < 3:
+                bot.reply_to(m, "Cú pháp: /publishing_resolve <publishing_job_id> <uncertain|published|failed|pending> <evidence>")
+                return
+            jid, new_st, evidence = parts[0], parts[1].lower(), parts[2]
+            pub_url = evidence if new_st == "published" and evidence.startswith("http") else ""
+            try:
+                updated = publishing_manager.reconcile_job(
+                    jid,
+                    new_st,
+                    resolved_by=str(m.from_user.id),
+                    evidence_note=evidence,
+                    published_url=pub_url,
+                )
+            except ValueError as exc:
+                _reply_html_chunks(bot, m, html.escape(f"ERROR: {exc}"))
+                return
+            if not updated:
+                bot.reply_to(m, f"Không tìm thấy job {html.escape(jid)}.")
+                return
+            orch.store.log_audit(
+                str(m.from_user.id),
+                "publishing_resolve",
+                profile_name,
+                {"publishing_job_id": jid, "new_status": new_st},
+            )
+            _reply_html_chunks(bot, m, html.escape(f"OK: {jid} -> {updated['status']}"))
 
     return registered
