@@ -37,6 +37,15 @@ DEFAULT_SOCIAL_DATA = ROOT_DIR / "social_post" / "data"
 VALID_WINDOWS = ("lifetime", "24h", "7d", "28d", "30d", "recent_posts")
 WINDOW_HOURS: dict[str, int] = {"24h": 24, "7d": 7 * 24, "28d": 28 * 24, "30d": 30 * 24}
 
+# Explicit AI action state-machine transitions (M5)
+ACTION_ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    "planned": frozenset({"executed", "failed", "cancelled"}),
+    "executed": frozenset({"verified", "failed"}),
+    "failed": frozenset({"planned"}),  # explicit retry only
+    "verified": frozenset(),
+    "cancelled": frozenset(),
+}
+
 ANALYTICS_DEFAULT_CONFIG: dict[str, Any] = {
     "enabled": False,
     "timezone": DEFAULT_TZ,
@@ -88,6 +97,31 @@ CREATE TABLE IF NOT EXISTS platform_metrics (
 );
 CREATE INDEX IF NOT EXISTS idx_platform_metrics_lookup
     ON platform_metrics(platform, metric_window, collected_at DESC);
+
+CREATE TABLE IF NOT EXISTS platform_metrics_duplicates_archive (
+    archive_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    original_id INTEGER,
+    archived_at TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT 'dedup_migration_m1',
+    profile TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    account_id TEXT NOT NULL DEFAULT '',
+    account_name TEXT NOT NULL DEFAULT '',
+    metric_window TEXT NOT NULL,
+    collected_at TEXT NOT NULL,
+    collection_status TEXT NOT NULL DEFAULT 'ok',
+    source TEXT NOT NULL DEFAULT 'stats_py_jsonl',
+    followers INTEGER,
+    total_views INTEGER,
+    likes INTEGER,
+    comments INTEGER,
+    shares INTEGER,
+    watch_hours REAL,
+    engagement_rate REAL,
+    posts_count INTEGER,
+    error_message TEXT NOT NULL DEFAULT '',
+    raw_meta_json TEXT NOT NULL DEFAULT '{}'
+);
 
 CREATE TABLE IF NOT EXISTS video_performance (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -208,11 +242,56 @@ def diagnose_facebook_auth(
     """
     Classifies Facebook / Business Suite authentication failures safely.
     Never accepts or returns cookie values, tokens, or passwords.
+
+    Precedence (M3):
+    1. `checkpoint_required` — checked FIRST so a checkpoint URL containing `login` is never
+       misclassified as ordinary session expiration.
+    2. `blank_or_timeout` — empty/unloaded page or DOM timeout is NOT confirmed auth expiry.
+    3. `session_expired` — explicit missing `c_user`, login redirect, or upstream login error.
+    4. `unknown_error` — any other non-empty error.
+    5. `ok` — no error detected.
+
+    Upstream limitation (`social_post/stats.py:399-400`):
+    `fanpage_stats()` currently raises `"chua dang nhap Facebook / Business Suite"` when EITHER
+    `"login" in fb.url()` OR `not body`. Until `stats.py` separates those two errors upstream,
+    blank-page crashes that emit that exact string cannot be distinguished from session expiry
+    from `error_message` alone.
     """
     err = (error_message or "").lower()
     u = (url or "").lower()
     b = (body_text or "").lower()
 
+    if (
+        "/checkpoint" in u
+        or "checkpoint" in err
+        or "xac minh" in err
+        or "xác minh" in err
+        or "confirm you're a human" in b
+        or "confirm that you're a human" in b
+    ):
+        return {
+            "status": "checkpoint_required",
+            "severity": "Critical",
+            "requires_owner_action": True,
+            "summary": "Facebook requested manual identity verification (checkpoint). Stop automatic retries.",
+            "recovery_steps": "Stop automated retries, open FoxProfile manually, and complete verification.",
+            "official_api_alternative": "Do not bypass checkpoints; resume only after manual verification completes.",
+        }
+    if (
+        "khong doc duoc bang" in err
+        or "timeout" in err
+        or "timed out" in err
+        or (not err and not b)
+        or (not err and "empty" in b)
+    ):
+        return {
+            "status": "blank_or_timeout",
+            "severity": "Medium",
+            "requires_owner_action": False,
+            "summary": "Business Suite returned an empty/unloaded page or timeout (not confirmed auth expiry).",
+            "recovery_steps": "Verify session on next scheduled run; check FoxProfile screenshot in logs.",
+            "official_api_alternative": "FB_PAGE_ACCESS_TOKEN avoids Business Suite DOM instability.",
+        }
     if has_c_user is False or "chua dang nhap" in err or "login" in u:
         return {
             "status": "session_expired",
@@ -228,24 +307,6 @@ def diagnose_facebook_auth(
                 if has_graph_token
                 else "Set FB_PAGE_ACCESS_TOKEN (pages_read_engagement, read_insights) to reduce browser session dependency."
             ),
-        }
-    if "/checkpoint" in u or "checkpoint" in err or "xac minh" in err or "confirm you're a human" in b:
-        return {
-            "status": "checkpoint_required",
-            "severity": "Critical",
-            "requires_owner_action": True,
-            "summary": "Facebook requested manual identity verification (checkpoint).",
-            "recovery_steps": "Stop automated retries, open FoxProfile manually, and complete verification.",
-            "official_api_alternative": "Do not bypass checkpoints; resume only after manual verification completes.",
-        }
-    if "khong doc duoc bang" in err or (not b and not err):
-        return {
-            "status": "blank_or_timeout",
-            "severity": "Medium",
-            "requires_owner_action": False,
-            "summary": "Business Suite returned an empty/unloaded page or timeout (not confirmed auth expiry).",
-            "recovery_steps": "Verify session on next scheduled run; check FoxProfile screenshot in logs.",
-            "official_api_alternative": "FB_PAGE_ACCESS_TOKEN avoids Business Suite DOM instability.",
         }
     if error_message:
         return {
@@ -346,6 +407,58 @@ class AnalyticsStore:
         with self._tx() as conn:
             for stmt in [s.strip() for s in ANALYTICS_SCHEMA_SQL.split(";") if s.strip()]:
                 conn.execute(stmt)
+            self._migrate_dedup_platform_metrics(conn)
+
+    def _migrate_dedup_platform_metrics(self, conn: sqlite3.Connection) -> None:
+        """
+        Safely deduplicates any pre-existing `platform_metrics` rows sharing the natural key
+        (archiving superseded rows instead of deleting them) and adds the UNIQUE index (M1).
+        """
+        has_idx = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_platform_metrics_natural'"
+        ).fetchone()
+        if has_idx:
+            return
+        dup_groups = conn.execute(
+            """SELECT profile, platform, account_id, metric_window, collected_at, source, MAX(id) AS keep_id
+               FROM platform_metrics
+               GROUP BY profile, platform, account_id, metric_window, collected_at, source
+               HAVING COUNT(*) > 1"""
+        ).fetchall()
+        ts = now_in_tz().isoformat(timespec="seconds")
+        for g in dup_groups:
+            conn.execute(
+                """INSERT INTO platform_metrics_duplicates_archive(
+                       original_id, archived_at, reason, profile, platform, account_id, account_name,
+                       metric_window, collected_at, collection_status, source, followers, total_views,
+                       likes, comments, shares, watch_hours, engagement_rate, posts_count,
+                       error_message, raw_meta_json
+                   )
+                   SELECT id, ?, 'dedup_migration_m1', profile, platform, account_id, account_name,
+                          metric_window, collected_at, collection_status, source, followers, total_views,
+                          likes, comments, shares, watch_hours, engagement_rate, posts_count,
+                          error_message, raw_meta_json
+                   FROM platform_metrics
+                   WHERE profile=? AND platform=? AND account_id=? AND metric_window=?
+                     AND collected_at=? AND source=? AND id != ?""",
+                (
+                    ts, g["profile"], g["platform"], g["account_id"], g["metric_window"],
+                    g["collected_at"], g["source"], g["keep_id"],
+                ),
+            )
+            conn.execute(
+                """DELETE FROM platform_metrics
+                   WHERE profile=? AND platform=? AND account_id=? AND metric_window=?
+                     AND collected_at=? AND source=? AND id != ?""",
+                (
+                    g["profile"], g["platform"], g["account_id"], g["metric_window"],
+                    g["collected_at"], g["source"], g["keep_id"],
+                ),
+            )
+        conn.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_metrics_natural
+               ON platform_metrics(profile, platform, account_id, metric_window, collected_at, source)"""
+        )
 
     # ---------- Platform metrics ----------
 
@@ -375,13 +488,26 @@ class AnalyticsStore:
             raise ValueError(f"Invalid metric_window '{metric_window}'. Must be one of {VALID_WINDOWS}")
         plat = _normalize_platform(platform)
         with self._tx() as conn:
-            cur = conn.execute(
+            conn.execute(
                 """INSERT INTO platform_metrics(
                        profile, platform, account_id, account_name, metric_window,
                        collected_at, collection_status, source,
                        followers, total_views, likes, comments, shares,
                        watch_hours, engagement_rate, posts_count, error_message, raw_meta_json
-                   ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(profile, platform, account_id, metric_window, collected_at, source) DO UPDATE SET
+                       account_name = CASE WHEN excluded.account_name != '' THEN excluded.account_name ELSE platform_metrics.account_name END,
+                       collection_status = excluded.collection_status,
+                       followers = COALESCE(excluded.followers, platform_metrics.followers),
+                       total_views = COALESCE(excluded.total_views, platform_metrics.total_views),
+                       likes = COALESCE(excluded.likes, platform_metrics.likes),
+                       comments = COALESCE(excluded.comments, platform_metrics.comments),
+                       shares = COALESCE(excluded.shares, platform_metrics.shares),
+                       watch_hours = COALESCE(excluded.watch_hours, platform_metrics.watch_hours),
+                       engagement_rate = COALESCE(excluded.engagement_rate, platform_metrics.engagement_rate),
+                       posts_count = COALESCE(excluded.posts_count, platform_metrics.posts_count),
+                       error_message = CASE WHEN excluded.error_message != '' THEN excluded.error_message ELSE platform_metrics.error_message END,
+                       raw_meta_json = CASE WHEN excluded.raw_meta_json != '{}' THEN excluded.raw_meta_json ELSE platform_metrics.raw_meta_json END""",
                 (
                     profile, plat, account_id, account_name, metric_window,
                     collected_at, collection_status, source,
@@ -392,7 +518,13 @@ class AnalyticsStore:
                     json.dumps(raw_meta or {}, ensure_ascii=False),
                 ),
             )
-            return int(cur.lastrowid)
+            row = conn.execute(
+                """SELECT id FROM platform_metrics
+                   WHERE profile=? AND platform=? AND account_id=? AND metric_window=?
+                     AND collected_at=? AND source=?""",
+                (profile, plat, account_id, metric_window, collected_at, source),
+            ).fetchone()
+            return int(row["id"])
 
     def list_platform_metrics(
         self,
@@ -655,17 +787,40 @@ class AnalyticsStore:
         execution_result: str = "",
         error_info: str = "",
     ) -> dict[str, Any] | None:
+        """
+        Transaction-safe forward state machine (M5):
+        - Allowed transitions: `planned -> executed|failed|cancelled`,
+          `executed -> verified|failed`, `failed -> planned` (explicit retry).
+        - Terminal states (`verified`, `cancelled`) reject all further transitions.
+        - Transitioning to `verified` REQUIRES non-empty `execution_result` evidence.
+        """
+        next_st = (execution_status or "").strip().lower()
+        if next_st not in ACTION_ALLOWED_TRANSITIONS:
+            raise ValueError(f"Unknown action status '{execution_status}'.")
+        evidence = str(execution_result or "").strip()
+        if next_st == "verified" and not evidence:
+            raise ValueError("Verification evidence (execution_result) is required to mark an action as verified.")
         ts = now_in_tz().isoformat(timespec="seconds")
         with self._tx() as conn:
+            row = conn.execute("SELECT * FROM ai_actions WHERE id=?", (action_id,)).fetchone()
+            if not row:
+                return None
+            cur_st = str(row["execution_status"])
+            allowed = ACTION_ALLOWED_TRANSITIONS.get(cur_st, frozenset())
+            if next_st not in allowed:
+                raise ValueError(
+                    f"Invalid action state transition: '{cur_st}' -> '{next_st}'. "
+                    f"Allowed from '{cur_st}': {sorted(allowed) or 'none (terminal)'}."
+                )
             conn.execute(
                 """UPDATE ai_actions
                    SET execution_status=?, execution_result=?, error_info=?,
                        executed_at=CASE WHEN ? IN ('executed','failed','verified') THEN ? ELSE executed_at END
                    WHERE id=?""",
-                (execution_status, execution_result[:500], error_info[:500], execution_status, ts, action_id),
+                (next_st, evidence[:500], str(error_info or "")[:500], next_st, ts, action_id),
             )
-            row = conn.execute("SELECT * FROM ai_actions WHERE id=?", (action_id,)).fetchone()
-        return dict(row) if row else None
+            updated = conn.execute("SELECT * FROM ai_actions WHERE id=?", (action_id,)).fetchone()
+        return dict(updated) if updated else None
 
     def list_actions(self, status: str = "", limit: int = 30) -> list[dict[str, Any]]:
         with self._tx() as conn:
@@ -856,7 +1011,20 @@ class AnalyticsService:
                 eng_total = (total_likes or 0) + (total_comments or 0) + (total_shares or 0)
                 eng_rate = round(eng_total / total_views * 100.0, 2)
 
-            # 1) Recent-posts window metric row
+            total_posts = len(posts)
+            partial_flags = {
+                "total_posts": total_posts,
+                "views_count": len(views_list),
+                "likes_count": len(likes_list),
+                "comments_count": len(comments_list),
+                "shares_count": len(shares_list),
+                "partial": bool(total_posts > 0 and any(
+                    c < total_posts for c in (len(views_list), len(likes_list), len(comments_list), len(shares_list))
+                )),
+                "source": "stats_py_jsonl",
+            }
+
+            # 1) Recent-posts window metric row (M2: NEVER fall back to lifetime profile total_likes!)
             self.store.record_platform_metric(
                 profile=profile,
                 platform=plat,
@@ -867,13 +1035,30 @@ class AnalyticsService:
                 collection_status="ok",
                 followers=_safe_int(pl.get("followers")),
                 total_views=total_views,
-                likes=total_likes if total_likes is not None else _safe_int(pl.get("total_likes")),
+                likes=total_likes,
                 comments=total_comments,
                 shares=total_shares,
                 engagement_rate=eng_rate,
-                posts_count=len(posts),
+                posts_count=total_posts,
+                raw_meta=partial_flags,
             )
             metrics_saved += 1
+
+            # 1b) Separate lifetime row when TikTok exposes lifetime profile total_likes (M2)
+            if pl.get("total_likes") is not None:
+                self.store.record_platform_metric(
+                    profile=profile,
+                    platform=plat,
+                    account_id=account_id,
+                    account_name=account_name,
+                    metric_window="lifetime",
+                    collected_at=collected_at,
+                    collection_status="ok",
+                    followers=_safe_int(pl.get("followers")),
+                    likes=_safe_int(pl.get("total_likes")),
+                    source="tiktok_profile_lifetime",
+                )
+                metrics_saved += 1
 
             # 2) Separate 28d metric row when YouTube exposes views_28d / watch_hours_28d
             if pl.get("views_28d") is not None or pl.get("watch_hours_28d") is not None:
@@ -1156,17 +1341,28 @@ class AnalyticsService:
                     follower_growth += int(fd)
                     has_foll_delta = True
             else:
-                sev = "High" if plat == "fanpage" and latest["collection_status"] in ("session_expired", "checkpoint_required") else "Medium"
+                st = latest["collection_status"]
+                if st == "checkpoint_required":
+                    sev = "Critical"
+                    recovery = "owner_manual_verification_required_no_retry"
+                    owner_attention.append(
+                        "Facebook / Business Suite (checkpoint_required — CRITICAL): manual verification required in FoxProfile. Do NOT retry automatically."
+                    )
+                elif st == "session_expired":
+                    sev = "High"
+                    recovery = "needs_manual_action"
+                    owner_attention.append(
+                        "Facebook / Business Suite (session_expired): re-authenticate manually in FoxProfile or configure FB_PAGE_ACCESS_TOKEN."
+                    )
+                else:
+                    sev = "Medium"
+                    recovery = "retry_next_run"
                 issues.append({
                     "component": plat,
                     "severity": sev,
-                    "error": latest["error_message"] or latest["collection_status"],
-                    "recovery_status": "needs_manual_action" if sev in ("High", "Critical") else "retry_next_run",
+                    "error": latest["error_message"] or st,
+                    "recovery_status": recovery,
                 })
-                if plat == "fanpage" and latest["collection_status"] in ("session_expired", "checkpoint_required"):
-                    owner_attention.append(
-                        f"Facebook / Business Suite ({latest['collection_status']}): re-authenticate manually in FoxProfile or configure FB_PAGE_ACCESS_TOKEN."
-                    )
 
         overall_status = "Healthy"
         if any(i.get("severity") == "Critical" for i in issues):
@@ -1227,11 +1423,18 @@ class AnalyticsService:
                 w28_txt = f" | 28d views={_fmt(w['total_views'])}, watch_h={_fmt(w['watch_hours'])}"
             d7 = info["compare_7d"]["total_views"]["delta"]
             d7_txt = f" ({'+' if d7 >= 0 else ''}{_fmt(d7)} vs prev 7d)" if d7 is not None else " (7d delta: insufficient data)"
+            try:
+                raw_meta = json.loads(m.get("raw_meta_json") or "{}")
+            except (TypeError, ValueError):
+                raw_meta = {}
+            partial_note = ""
+            if raw_meta.get("partial") and raw_meta.get("total_posts"):
+                partial_note = f" [partial: {raw_meta.get('views_count', 0)}/{raw_meta['total_posts']} views, {raw_meta.get('likes_count', 0)}/{raw_meta['total_posts']} likes]"
             lines.append(
                 f"• <b>{label}</b> ({_esc(m['account_name'] or m['account_id'])}): "
                 f"followers={_fmt(m['followers'])}, views={_fmt(m['total_views'])}{d7_txt}, "
                 f"likes={_fmt(m['likes'])}, comments={_fmt(m['comments'])}, shares={_fmt(m['shares'])}, "
-                f"eng={_fmt(m['engagement_rate'])}%{w28_txt}"
+                f"eng={_fmt(m['engagement_rate'])}%{w28_txt}{_esc(partial_note)}"
             )
 
         lines += ["", "<b>3. Video Performance</b>"]

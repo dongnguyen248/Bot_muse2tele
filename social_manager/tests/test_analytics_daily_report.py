@@ -14,7 +14,7 @@ from social_manager.analytics import (
     diagnose_facebook_auth,
     load_analytics_config,
 )
-from social_manager.analytics_telegram import ANALYTICS_COMMANDS, register_analytics_handlers
+from social_manager.analytics_telegram import ANALYTICS_COMMANDS, register_analytics_handlers, split_html_message
 from social_manager.content_strategy import ContentStrategyScheduler
 from social_manager.storage import SocialStore
 
@@ -273,3 +273,178 @@ def test_telegram_commands_and_restart_recovery(tmp_path: Path):
 
     handlers["strategy_status"](_msg("/strategy_status"))
     assert "disabled" in replies[-1][1]
+
+
+def test_m1_reingest_idempotent_and_dedup_migration(tmp_path: Path):
+    import json
+    import sqlite3
+
+    db = tmp_path / "m1.db"
+    stats_dir = tmp_path / "social_data" / "stats"
+    stats_dir.mkdir(parents=True)
+    snap = {
+        "at": "2026-12-23T20:00:00+07:00",
+        "profile": "Lieu Nhu Yen",
+        "platforms": [
+            {"platform": "tiktok", "account": "lny", "followers": 100, "posts": [{"id": "t1", "views": 250, "likes": 10, "comments": 2}]}
+        ],
+    }
+    (stats_dir / "lny.jsonl").write_text(json.dumps(snap) + "\n", encoding="utf-8")
+
+    svc = AnalyticsService(db_path=db, social_data_dir=tmp_path / "social_data")
+    svc.ingest_stats_dir()
+    svc.ingest_stats_dir()  # repeat ingestion must NOT duplicate
+    rows = svc.store.list_platform_metrics(platform="tiktok", metric_window="recent_posts")
+    assert len(rows) == 1
+
+    # Different observation timestamp remains distinct
+    snap2 = {**snap, "at": "2026-12-24T20:00:00+07:00"}
+    svc.ingest_snapshot(snap2)
+    assert len(svc.store.list_platform_metrics(platform="tiktok", metric_window="recent_posts")) == 2
+
+    # Legacy DB with pre-existing duplicate rows migrates safely and archives extras
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.execute(
+        """CREATE TABLE platform_metrics (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            profile TEXT NOT NULL, platform TEXT NOT NULL, account_id TEXT NOT NULL DEFAULT '',
+            account_name TEXT NOT NULL DEFAULT '', metric_window TEXT NOT NULL, collected_at TEXT NOT NULL,
+            collection_status TEXT NOT NULL DEFAULT 'ok', source TEXT NOT NULL DEFAULT 'stats_py_jsonl',
+            followers INTEGER, total_views INTEGER, likes INTEGER, comments INTEGER, shares INTEGER,
+            watch_hours REAL, engagement_rate REAL, posts_count INTEGER, error_message TEXT NOT NULL DEFAULT '',
+            raw_meta_json TEXT NOT NULL DEFAULT '{}'
+        )"""
+    )
+    for fv in (90, 95):
+        conn.execute(
+            "INSERT INTO platform_metrics(profile, platform, account_id, metric_window, collected_at, source, followers) VALUES('p','tiktok','a','recent_posts','2026-12-20T20:00','stats_py_jsonl',?)",
+            (fv,),
+        )
+    conn.commit()
+    conn.close()
+
+    migrated = AnalyticsStore(legacy_db)
+    kept = migrated.list_platform_metrics(platform="tiktok", metric_window="recent_posts")
+    assert len(kept) == 1 and kept[0]["followers"] == 95
+    conn = sqlite3.connect(str(legacy_db))
+    archived = conn.execute("SELECT COUNT(*) FROM platform_metrics_duplicates_archive").fetchone()[0]
+    conn.close()
+    assert archived == 1
+
+
+def test_m2_tiktok_lifetime_never_contaminates_recent_posts(tmp_path: Path):
+    db = tmp_path / "m2.db"
+    svc = AnalyticsService(db_path=db)
+    svc.ingest_snapshot({
+        "at": "2026-12-23T20:00:00+07:00",
+        "profile": "Lieu Nhu Yen",
+        "platforms": [
+            {
+                "platform": "tiktok",
+                "account": "lny",
+                "followers": 80,
+                "total_likes": 9999,
+                "posts": [{"id": "t1", "views": 100, "likes": None, "comments": 1}],
+            }
+        ],
+    })
+    recent = svc.store.list_platform_metrics(platform="tiktok", metric_window="recent_posts")
+    lifetime = svc.store.list_platform_metrics(platform="tiktok", metric_window="lifetime")
+    assert len(recent) == 1 and recent[0]["likes"] is None
+    assert len(lifetime) == 1 and lifetime[0]["likes"] == 9999
+
+
+def test_m3_and_l1_checkpoint_precedence_blank_and_critical_severity(tmp_path: Path):
+    # Checkpoint takes precedence even if URL contains 'login' or has_c_user=False
+    d_cp = diagnose_facebook_auth(
+        "chua dang nhap",
+        url="https://www.facebook.com/login/?next=https://www.facebook.com/checkpoint/",
+        has_c_user=False,
+    )
+    assert d_cp["status"] == "checkpoint_required" and d_cp["severity"] == "Critical"
+    d_blank = diagnose_facebook_auth("", url="https://business.facebook.com/latest/home", body_text="")
+    assert d_blank["status"] == "blank_or_timeout"
+
+    db = tmp_path / "l1.db"
+    svc = AnalyticsService(db_path=db)
+    svc.ingest_snapshot({
+        "at": "2026-12-23T20:00:00+07:00",
+        "profile": "Lieu Nhu Yen",
+        "platforms": [
+            {"platform": "fanpage", "account": "123", "error": "Facebook checkpoint: xac minh tai khoan"},
+            {"platform": "tiktok", "account": "lny", "followers": 50, "posts": [{"id": "t1", "views": 120, "likes": 10, "comments": 1}]},
+        ],
+    })
+    rep, _ = svc.build_daily_report(report_date="2026-12-23")
+    assert rep["overall_status"] == "Critical"
+    assert any(i["severity"] == "Critical" and "no_retry" in i["recovery_status"] for i in rep["unresolved_issues"])
+    assert any("Do NOT retry" in x for x in rep["owner_attention"])
+
+
+def test_m4_split_html_message_preserves_tags_entities_and_unicode():
+    body = "<b>" + ("Tiếng Việt &amp; fitness " * 120) + "</b>\n" + ("<code>item &lt;1&gt;</code>\n" * 60)
+    chunks = split_html_message(body, limit=500)
+    assert len(chunks) > 1
+    for c in chunks:
+        assert len(c) <= 500
+        assert c.count("<b>") == c.count("</b>")
+        assert c.count("<code>") == c.count("</code>")
+        # Must not end with an unclosed tag or broken entity
+        assert not c.rstrip().endswith("&am") and not c.rstrip().endswith("<b")
+
+
+def test_m5_action_state_transitions_and_evidence(tmp_path: Path):
+    import pytest
+
+    db = tmp_path / "m5.db"
+    store = AnalyticsStore(db)
+    aid, _ = store.record_action(action_key="act:1", action_type="test_hook", description="Try question hook")
+
+    # Cannot jump directly planned -> verified or verify without evidence
+    with pytest.raises(ValueError):
+        store.update_action_status(aid, "verified", execution_result="evidence")
+    with pytest.raises(ValueError):
+        store.update_action_status(aid, "verified", execution_result="")
+
+    store.update_action_status(aid, "executed", execution_result="applied to next job")
+    # Cannot move executed -> planned
+    with pytest.raises(ValueError):
+        store.update_action_status(aid, "planned")
+    # Cannot verify without evidence
+    with pytest.raises(ValueError):
+        store.update_action_status(aid, "verified", execution_result="   ")
+
+    verified = store.update_action_status(aid, "verified", execution_result="avg_views +18% over n=6")
+    assert verified["execution_status"] == "verified"
+    # Terminal state cannot be overwritten
+    with pytest.raises(ValueError):
+        store.update_action_status(aid, "failed", error_info="late failure")
+
+
+def test_l2_partial_post_counts_recorded_and_shown_in_report(tmp_path: Path):
+    import json
+
+    db = tmp_path / "l2.db"
+    svc = AnalyticsService(db_path=db)
+    svc.ingest_snapshot({
+        "at": "2026-12-23T20:00:00+07:00",
+        "profile": "Lieu Nhu Yen",
+        "platforms": [
+            {
+                "platform": "youtube",
+                "account": "dhf",
+                "followers": 30,
+                "posts": [
+                    {"id": "y1", "views": 100, "likes": 10, "comments": 1},
+                    {"id": "y2", "views": None, "likes": None, "comments": 0},
+                ],
+            }
+        ],
+    })
+    m = svc.store.list_platform_metrics(platform="youtube", metric_window="recent_posts")[0]
+    meta = json.loads(m["raw_meta_json"])
+    assert meta["partial"] is True
+    assert meta["total_posts"] == 2 and meta["views_count"] == 1 and meta["likes_count"] == 1
+    rep, _ = svc.build_daily_report(report_date="2026-12-23")
+    assert "partial: 1/2 views" in rep["report_html"]
