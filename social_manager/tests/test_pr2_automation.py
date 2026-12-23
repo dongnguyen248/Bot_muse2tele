@@ -186,3 +186,64 @@ def test_12_13_disabled_default_and_telegram_admin_controls(tmp_path):
     assert sched.get_config()["enabled"] is True
     fbot.cmds["strategy_disable"](types.SimpleNamespace(from_user=types.SimpleNamespace(id=999), text="/strategy_disable"))
     assert sched.get_config()["enabled"] is False
+
+
+def test_pr1_to_pr2_db_upgrade_idempotent(tmp_path):
+    import sqlite3
+    db = tmp_path / "pr1_upgrade.db"
+    c = sqlite3.connect(str(db))
+    c.execute("PRAGMA journal_mode=WAL;")
+    c.execute(
+        """CREATE TABLE content_strategy_jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_key TEXT NOT NULL UNIQUE,
+            profile TEXT NOT NULL,
+            category TEXT NOT NULL,
+            topic_label TEXT NOT NULL,
+            day TEXT NOT NULL,
+            slot INTEGER NOT NULL,
+            theme TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 3,
+            last_error TEXT NOT NULL DEFAULT '',
+            started_at REAL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )"""
+    )
+    c.execute(
+        """INSERT INTO content_strategy_jobs(
+            job_key, profile, category, topic_label, day, slot, theme, prompt, status, created_at, updated_at
+        ) VALUES('Lieu Nhu Yen:fitness:2026-12-22:1', 'Lieu Nhu Yen', 'fitness', 'Daily Home Fit',
+                 '2026-12-22', 1, 'Old theme', 'Old prompt', 'dispatched',
+                 '2026-12-22T08:00:00', '2026-12-22T08:00:00')"""
+    )
+    c.commit()
+    c.close()
+
+    ContentStrategyScheduler(db_path=db, config=_pr2_cfg(enabled=False))
+    sched2 = ContentStrategyScheduler(db_path=db, config=_pr2_cfg(enabled=False))
+    jobs = sched2.list_jobs()
+    assert len(jobs) == 1
+    assert jobs[0]["theme"] == "Old theme"
+    assert jobs[0]["publish_status"] == "not_started"
+    assert jobs[0]["qa_status"] == "not_started"
+
+
+def test_publish_job_blocks_concurrent_publishing_and_failed_replacement(tmp_path):
+    sched = ContentStrategyScheduler(db_path=tmp_path / "pr2.db", config=_pr2_cfg())
+    j = sched.enqueue_rotating_daily_job("Lieu Nhu Yen", now=datetime(2026, 12, 23, 8, 0))
+    sched.record_generation_result(j["id"], video_path="/tmp/good1.mp4", qa_fn=lambda p: (True, "ok"))
+
+    # Simulate replacement failing QA -> clears video_path so old video cannot leak to publish
+    q_fail = sched.record_generation_result(j["id"], video_path="/tmp/bad2.mp4", qa_fn=lambda p: (False, "blurry"))
+    assert q_fail["video_path"] == "" and q_fail["qa_status"] == "failed"
+    assert sched.publish_job(j["id"], lambda job, plat: {"ok": True}).get("publish_blocked") == "qa_or_generation_not_passed"
+
+    # Simulate concurrent publish already in progress
+    sched.record_generation_result(j["id"], video_path="/tmp/good2.mp4", qa_fn=lambda p: (True, "ok"))
+    with sched._immediate_tx() as conn:
+        conn.execute("UPDATE content_strategy_jobs SET publish_status='publishing' WHERE id=?", (j["id"],))
+    assert sched.publish_job(j["id"], lambda job, plat: {"ok": True}).get("publish_blocked") == "already_publishing"

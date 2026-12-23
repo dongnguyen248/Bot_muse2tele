@@ -305,8 +305,9 @@ class ContentStrategyScheduler:
         with self._lock:
             conn = sqlite3.connect(str(self.db_path), timeout=20.0, isolation_level=None)
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL;")
+            # Set busy_timeout BEFORE journal_mode=WAL to avoid transient locks on fresh DB init
             conn.execute("PRAGMA busy_timeout=15000;")
+            conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute("BEGIN IMMEDIATE;")
             try:
                 yield conn
@@ -628,10 +629,10 @@ class ContentStrategyScheduler:
                 next_status = "pending" if new_qa < int(row["max_qa_attempts"]) else "failed"
                 conn.execute(
                     """UPDATE content_strategy_jobs
-                       SET status=?, video_path=?, session_id=?, qa_status='failed',
+                       SET status=?, video_path='', session_id=?, qa_status='failed',
                            qa_notes=?, qa_attempts=?, last_error=?, started_at=NULL, claimed_by='', updated_at=?
                        WHERE id=?""",
-                    (next_status, video_path, session_id, qa_note[:400], new_qa, f"qa_failed: {qa_note}"[:400], _now_iso(), job_id),
+                    (next_status, session_id, qa_note[:400], new_qa, f"qa_failed: {qa_note}"[:400], _now_iso(), job_id),
                 )
             return self._decode_row(conn.execute("SELECT * FROM content_strategy_jobs WHERE id=?", (job_id,)).fetchone())
 
@@ -661,6 +662,8 @@ class ContentStrategyScheduler:
                 return {**job, "publish_blocked": "qa_or_generation_not_passed"}
             if job["publish_status"] == "published":
                 return {**job, "publish_blocked": "already_published"}
+            if job["publish_status"] == "publishing":
+                return {**job, "publish_blocked": "already_publishing"}
             conn.execute(
                 "UPDATE content_strategy_jobs SET publish_status='publishing', publish_attempts=publish_attempts+1, updated_at=? WHERE id=?",
                 (_now_iso(), job_id),
