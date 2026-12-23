@@ -31,6 +31,7 @@ from .analytics_telegram import _reply_html_chunks, split_html_message
 from .content_strategy import ContentStrategyScheduler
 from .content_strategy_telegram import format_job_summary
 from .orchestrator import SocialOrchestrator
+from .source_manager import SourceManager, format_added_response, format_duplicate_response
 from .telegram_ui import register_telegram_handlers
 
 DEFAULT_TZ = "Asia/Ho_Chi_Minh"
@@ -63,6 +64,14 @@ CHANNEL_MANAGER_COMMANDS: list[tuple[str, str]] = [
     ("action_history", "Executed and verified AI actions"),
     ("health", "Bot and module health"),
     ("cm_help", "AI Channel Manager command list and usage"),
+]
+
+SOURCE_COMMANDS: list[tuple[str, str]] = [
+    ("nguon", "Add reference source URL with deduplication (/nguon <url>)"),
+    ("nguon_list", "List saved reference sources (/nguon_list [platform])"),
+    ("nguon_check", "Check source duplicate without inserting (/nguon_check <url>)"),
+    ("nguon_stats", "Show reference source statistics"),
+    ("nguon_delete", "Deactivate reference source (/nguon_delete <id>)"),
 ]
 
 
@@ -325,6 +334,7 @@ def register_channel_manager_handlers(
     types_mod: Any,
     profile_name: str = "",
     config: dict[str, Any] | None = None,
+    source_manager: SourceManager | None = None,
     include_social_base: bool = True,
     register_help_alias: bool = False,
 ) -> list[str]:
@@ -592,8 +602,96 @@ def register_channel_manager_handlers(
         if not _guard(m):
             return
         lines = ["<b>AI Channel Manager Commands</b>"]
-        for name, desc in CHANNEL_MANAGER_COMMANDS:
+        all_cmds = CHANNEL_MANAGER_COMMANDS + (SOURCE_COMMANDS if source_manager is not None else [])
+        for name, desc in all_cmds:
             lines.append(f"• <code>/{name}</code> — {html.escape(desc)}")
         _reply_html_chunks(bot, m, "\n".join(lines))
+
+    # ---------- PR6 Reference Source Management (/nguon*) ----------
+
+    if source_manager is not None:
+        @_cmd(["nguon"])
+        def _nguon(m: Any) -> None:
+            if not _guard(m):
+                return
+            url = _arg(m)
+            if not url:
+                st = source_manager.stats()
+                _reply_html_chunks(
+                    bot,
+                    m,
+                    html.escape(
+                        f"Reference sources: active={st['active']}, inactive={st['inactive']}, usages={st['total_usages']}\n"
+                        "Usage: /nguon <url> | /nguon_list | /nguon_check <url> | /nguon_stats | /nguon_delete <id>"
+                    ),
+                )
+                return
+            res = source_manager.add_source(url)
+            if not res["ok"]:
+                _reply_html_chunks(bot, m, html.escape(f"ERROR: Invalid or unsafe URL ({res['error']})."))
+                return
+            if res["created"]:
+                orch.store.log_audit(str(m.from_user.id), "nguon_add", profile_name, {"source_id": res["source"]["id"]})
+                _reply_html_chunks(bot, m, html.escape(format_added_response(res["source"])))
+            else:
+                _reply_html_chunks(bot, m, html.escape(format_duplicate_response(res["source"], res["reason"])))
+
+        @_cmd(["nguon_list"])
+        def _nguon_list(m: Any) -> None:
+            if not _guard(m):
+                return
+            plat = _arg(m).lower()
+            rows = source_manager.list_sources(platform=plat, limit=20)
+            if not rows:
+                bot.reply_to(m, "Chưa có nguồn tham khảo nào.")
+                return
+            lines = [f"#{r['id']} [{r['platform']}] {r['title'] or r['normalized_url']}" for r in rows]
+            _reply_html_chunks(bot, m, html.escape("\n".join(lines)))
+
+        @_cmd(["nguon_check"])
+        def _nguon_check(m: Any) -> None:
+            if not _guard(m):
+                return
+            url = _arg(m)
+            if not url:
+                bot.reply_to(m, "Cú pháp: /nguon_check <url>")
+                return
+            res = source_manager.check_duplicate(url)
+            if not res["valid"]:
+                _reply_html_chunks(bot, m, html.escape(f"ERROR: Invalid or unsafe URL ({res['error']})."))
+                return
+            if res["duplicate"]:
+                _reply_html_chunks(bot, m, html.escape(format_duplicate_response(res["source"], res["reason"])))
+            else:
+                _reply_html_chunks(bot, m, html.escape(f"OK: URL is new ({res['platform']}, {res['normalized_url']})."))
+
+        @_cmd(["nguon_stats"])
+        def _nguon_stats(m: Any) -> None:
+            if not _guard(m):
+                return
+            st = source_manager.stats()
+            txt = (
+                f"Reference Sources Stats\n"
+                f"• Total: {st['total']} (active={st['active']}, inactive={st['inactive']})\n"
+                f"• By platform: {st['by_platform']}\n"
+                f"• Total usages: {st['total_usages']}"
+            )
+            _reply_html_chunks(bot, m, html.escape(txt))
+
+        @_cmd(["nguon_delete"])
+        def _nguon_delete(m: Any) -> None:
+            if not _guard(m):
+                return
+            try:
+                sid = int(_arg(m))
+            except ValueError:
+                bot.reply_to(m, "Cú pháp: /nguon_delete <source_id>")
+                return
+            row = source_manager.deactivate_source(sid)
+            if not row:
+                bot.reply_to(m, f"Không tìm thấy nguồn #{sid}.")
+                return
+            orch.store.log_audit(str(m.from_user.id), "nguon_deactivate", profile_name, {"source_id": sid})
+            bot.reply_to(m, f"✅ Đã tạm ngưng nguồn #{sid} (giữ lại lịch sử sử dụng).")
 
     return registered
