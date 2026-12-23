@@ -18,7 +18,9 @@ Safety:
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -30,8 +32,40 @@ from .orchestrator import SocialOrchestrator
 from .publishing_manager import PublishingManager
 from .source_manager import SourceManager
 
+logger = logging.getLogger(__name__)
 OWNERSHIP_KEY = "orchestrator_owner"
 EPOCH_KEY = "orchestrator_epoch"
+ALLOWED_VIDEO_EXTS = frozenset({".mp4", ".mov", ".mkv", ".webm"})
+
+
+def validate_video_qa(
+    video_path: str | Path,
+    *,
+    min_bytes: int = 1024,
+    allowed_exts: frozenset[str] = ALLOWED_VIDEO_EXTS,
+) -> tuple[bool, str]:
+    """Fail-closed pre-publishing video QA gate (Stage D)."""
+    raw = str(video_path or "").strip()
+    if not raw:
+        return False, "qa_missing_path"
+    p = Path(raw)
+    if not p.is_file():
+        return False, f"qa_file_not_found:{p.name}"
+    if p.suffix.lower() not in allowed_exts:
+        return False, f"qa_unsupported_ext:{p.suffix}"
+    try:
+        sz = p.stat().st_size
+    except OSError as exc:
+        return False, f"qa_stat_error:{exc}"
+    if sz < min_bytes:
+        return False, f"qa_file_too_small:{sz}"
+    try:
+        with p.open("rb") as fh:
+            if not fh.read(min(16, sz)):
+                return False, "qa_unreadable"
+    except OSError as exc:
+        return False, f"qa_read_error:{exc}"
+    return True, f"qa_ok:{sz}_bytes"
 
 LEASE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS orchestrator_leases (
@@ -253,12 +287,92 @@ class UnifiedChannelManager:
             "publish_results": pub_results,
         }
 
+    def rollback_to_legacy(self, actor: str = "owner", *, allow_with_active: bool = False) -> dict[str, Any]:
+        """Atomically transfers ownership back to `legacy`, preserving all Stage D history."""
+        owner = self.set_owner("legacy", actor=actor, allow_with_active=allow_with_active)
+        return {"owner": owner, "epoch": self.get_epoch()}
+
     def dashboard_summary(self, profile: str = "") -> dict[str, Any]:
         return {
             "orchestrator_owner": self.get_owner(),
+            "orchestrator_epoch": self.get_epoch(),
             "strategy_enabled": bool(self.strategy.get_config().get("enabled")),
             "today_job": self.strategy.get_today_job(profile) if profile else None,
             "source_stats": self.sources.stats(),
             "latest_daily_report": self.analytics.store.get_latest_daily_report(),
             "pending_ai_actions": len(self.analytics.store.list_actions(status="planned", limit=100)),
         }
+
+
+class StageDOrchestratorLoop:
+    """
+    One-shot, exception-safe background loop for the Unified AI Channel Manager (Stage D).
+    - Runs daily cycle ONLY when `orchestrator_owner == 'channel_manager'` AND `content_strategy_enabled`.
+    - Ingests analytics JSONL when `analytics_enabled`.
+    - Never fabricates videos or posts when `dispatch_fn`/`publish_fn` are not wired.
+    """
+
+    def __init__(
+        self,
+        manager: UnifiedChannelManager,
+        profile: str,
+        *,
+        config: dict[str, Any] | None = None,
+        interval_seconds: float = 300.0,
+        dispatch_fn: Callable[[dict[str, Any]], bool] | None = None,
+        publish_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> None:
+        self.manager = manager
+        self.profile = profile
+        self.config = dict(config or {})
+        self.interval_seconds = max(10.0, float(interval_seconds))
+        self.dispatch_fn = dispatch_fn
+        self.publish_fn = publish_fn
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._started = False
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def tick(self, now: datetime | None = None) -> dict[str, Any]:
+        if self.manager.get_owner() != "channel_manager":
+            return {"status": "blocked_not_owner", "ran": False}
+        out: dict[str, Any] = {"status": "ok", "ran": False}
+        if self.config.get("content_strategy_enabled") and self.profile:
+            out["cycle"] = self.manager.run_daily_cycle(
+                self.profile,
+                now=now,
+                dispatch_fn=self.dispatch_fn,
+                qa_fn=validate_video_qa,
+                publish_fn=self.publish_fn,
+            )
+            out["ran"] = bool(out["cycle"].get("ran"))
+        if self.config.get("analytics_enabled"):
+            out["analytics"] = self.manager.analytics.ingest_stats_dir()
+        return out
+
+    def start(self) -> bool:
+        with self._lock:
+            if self._started:
+                return False
+            self._stop_event.clear()
+            self._started = True
+            self._thread = threading.Thread(target=self._loop, name="stage-d-orchestrator", daemon=True)
+            self._thread.start()
+            return True
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.tick()
+            except Exception:
+                logger.exception("StageDOrchestratorLoop tick failed; continuing on next interval.")
+            self._stop_event.wait(self.interval_seconds)
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
