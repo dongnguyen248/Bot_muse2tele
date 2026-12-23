@@ -41,8 +41,4 @@
     <rect x="212" y="238" width="104" height="40" rx="12" fill="#a78bfa"/>
     <text x="238" y="264" font-size="16" fill="#ffffff">Sửa lại</text>
   </g>
-
-  <!-- ung ho -->
-  <rect x="80" y="545" width="520" height="58" rx="29" fill="url(#accent)"/>
-  <text x="110" y="583" font-size="24" font-weight="700" fill="#0f172a">❤️  Ủng hộ dự án: sanhdieu247.xyz</text>
 </svg>

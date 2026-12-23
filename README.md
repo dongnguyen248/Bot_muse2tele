@@ -2,9 +2,6 @@
 
 ![Muse2tele — Dùng Muse AI ngay trên Telegram](docs/promo.svg)
 
-> ❤️ **Ủng hộ dự án:** nếu Muse2tele giúp ích cho bạn, hãy ghé **[sanhdieu247.xyz](https://sanhdieu247.xyz)** để ủng
-> hộ và theo dõi các bản cập nhật mới.
-
 Muse2tele nối các tài khoản **Muse (muse.ai)** của bạn với **một nhóm Telegram**:
 
 - Mỗi profile trong FoxProfile (mỗi tài khoản Muse) có **một topic riêng** trong nhóm.
@@ -352,13 +349,6 @@ Nhật ký chi tiết của bot nằm ở `muse_telebot\muse_telebot.log` — g�
 
 ---
 
-## ❤️ Ủng hộ dự án
-
-Muse2tele được phát triển và chia sẻ miễn phí. Nếu bạn thấy hữu ích, hãy ủng hộ tại
-**[sanhdieu247.xyz](https://sanhdieu247.xyz)** — mỗi sự ủng hộ giúp dự án tiếp tục được duy trì và cải tiến.
-
----
-
 ## Dành cho người kỹ thuật
 
 ```
@@ -522,3 +512,43 @@ Muse2tele\
   `youtube_post.py --profile P --folder D --file F --expect-channel Handle [--caption-file F.txt] [--thumbs a b c]`
   (`--thumbs-only VIDEO_ID --thumbs a b c`: đặt lại thumbnail / A/B cho video đã đăng). Script làm việc trên một tab riêng, không
   đụng tab Muse của bot. Thư mục hàng đợi phải nằm trong `FOXPROFILE_UPLOAD_DIRS` (đổi ở dashboard → Thư mục upload).
+
+---
+
+## Tính năng mới: Autonomous AI Channel Manager (`social_manager/`)
+
+Các mô-đun nâng cấp theo hướng **Chủ kênh quản lý chiến lược — AI tự vận hành hằng ngày trong giới hạn đã duyệt**. Mặc định **tất cả cờ tự động hóa đều `false`** (an toàn, không tự chạy khi chưa bật).
+
+### 1. Social Manager & Chăm sóc cộng đồng
+- Quản lý tài khoản tập trung từ `post_map.json` / `fb_personal.json` (`account_registry.py`), chính sách & tạm dừng toàn cục/từng kênh (`policy_engine.py`).
+- Phân loại bình luận, gợi ý trả lời song ngữ Việt/Anh, hàng đợi duyệt qua Telegram (`reply_engine.py`, `community.py`, `orchestrator.py`, `telegram_ui.py`).
+- Trung thực về giới hạn API từng nền tảng (`fanpage` qua Graph API khi có token; `youtube` đọc bằng API key, trả lời cần OAuth2; `tiktok` và `fb_personal` ở chế độ `manual_only`).
+- Xem hướng dẫn chi tiết tại [docs/SOCIAL_MANAGER_GUIDE.md](docs/SOCIAL_MANAGER_GUIDE.md).
+
+### 2. Chiến lược & Tự động hóa nội dung (PR1 & PR2)
+- `social_manager/content_strategy.py` & `social_manager/content_strategy_telegram.py`:
+  - Lập lịch **đúng 1 video/ngày** theo múi giờ `Asia/Ho_Chi_Minh`, luân phiên cố định giữa **Life Philosophy** và **Fitness** (dựa trên `rotation_start_date`, không bị đổi khi restart).
+  - Tái sử dụng **1 nhân vật cố định** cho cả hai chuyên mục.
+  - Tách biệt rõ trạng thái tạo video (`pending` / `running` / `dispatched` / `completed` / `failed` / `uncertain`), kiểm tra QA (fail QA → xóa `video_path`, chặn đăng) và đăng bài theo từng nền tảng (`fanpage`, `tiktok`, `youtube`).
+  - Bảo vệ đa tiến trình bằng SQLite WAL (`PRAGMA busy_timeout=15000` + `BEGIN IMMEDIATE`), không retry mù đối với job `uncertain`, kèm helper backup an toàn `backup_database()`.
+
+### 3. Analytics & Báo cáo quản trị hằng ngày (PR3)
+- `social_manager/analytics.py` & `social_manager/analytics_telegram.py`:
+  - Lưu trữ lịch sử bền vững trong `social_manager.db` (`daily_channel_reports`, `platform_metrics`, `video_performance`, `ai_insights`, `ai_actions`, `ai_experiments`).
+  - Khóa tự nhiên chống trùng lặp snapshot (`idx_platform_metrics_natural` + bảng lưu trữ `platform_metrics_duplicates_archive`).
+  - Tách bạch rõ `metric_window` (`lifetime`, `24h`, `7d`, `28d`, `30d`, `recent_posts`); giá trị thiếu lưu `NULL` / hiển thị `N/A` (không bịa `0`).
+  - Chẩn đoán lỗi Facebook/Business Suite an toàn (`checkpoint_required` ưu tiên cao nhất, mức `Critical`, không auto-retry).
+  - Báo cáo HTML 8 phần có tách chunk an toàn (`split_html_message()`), phân biệt Fact vs Hypothesis và theo dõi hành động AI theo state-machine có bằng chứng xác minh (`verified`).
+
+### 4. Tích hợp Telegram & Gia cố độ tin cậy scheduler (PR4 & PR5)
+- `social_manager/channel_manager_telegram.py` & `social_manager/channel_manager.example.json`:
+  - Hợp nhất lệnh quản trị (`/dashboard`, `/strategy_today`, `/strategy_history`, `/strategy_status`, `/content_status`, `/content_history`, `/content_retry`, `/content_resolve`, `/daily_report`, `/analytics`, `/insights`, `/ai_actions`, `/action_history`, `/health`, `/cm_help`).
+  - Bốn cờ cấu hình độc lập, mặc định đều `false`: `content_strategy_enabled`, `video_automation_enabled`, `analytics_enabled`, `daily_report_scheduler_enabled`.
+  - Scheduler báo cáo hằng ngày (`DailyManagementReportScheduler`) độc lập với `/thongke` (08:00/20:00), dùng claim nguyên tử SQLite (`daily_report_deliveries`, `BEGIN IMMEDIATE`) và theo dõi tiến độ từng chunk (`sending` → `sent` / `partial_failed` / `uncertain` / `failed`), không tự retry mù khi lỗi mạng.
+  - Đăng ký handler idempotent theo từng bot instance bằng `weakref` để tránh đăng ký trùng lặp.
+
+### Kiểm thử nhanh
+```bash
+python -m pytest social_manager/tests/ muse_telebot/test_reference_sources.py -v
+```
+
