@@ -1317,7 +1317,10 @@ def deliver_new(fox, chat, r, target, busy):
     """Gui ve Telegram cac tin moi cua Muse da viet xong. Tra ve True neu con tin dang viet / dang tai."""
     # Tin da chuyen (ghi trong state) bo qua ngay: sau khi bot khoi dong lai r["seen"] rong, tin cu khong chu luc Muse
     # dang ban se lam vong nay dung cho mai, khong toi duoc tin moi phia sau.
-    delivered = set((load_state().get("delivered") or {}).get(chat["key"], []))
+    st_snap = load_state()
+    delivered = set((st_snap.get("delivered") or {}).get(chat["key"], []))
+    st_unavail = (st_snap.get("media_unavailable") or {}).get(chat["key"], {})
+    st_retries = (st_snap.get("media_retries") or {}).get(chat["key"], {})
     msgs = muse_sync.messages(fox)
     for i, msg in enumerate(msgs):
         if msg["role"] != "assistant" or msg["id"] in r["seen"]:
@@ -1331,15 +1334,41 @@ def deliver_new(fox, chat, r, target, busy):
             return True
         stuck = [a for a in msg["media"] if not a["src"] and a["kind"] in KIND_LABEL]
         unfound = any(a["kind"] == "missing" and not a.get("lost") for a in msg["media"])
+        if (stuck or unfound) and msg["id"] in st_unavail:
+            # Da het so lan thu tai lai truoc do (luu trong state, chiu restart) -> khong lap reload vo han nua
+            stuck, unfound = [], False
         waited = time.time() - r["waiting"].setdefault(msg["id"], time.time()) if stuck or unfound else 0
         # O luoi chua hien (pending, xem muse_sync.MESSAGES_JS): cho toi MEDIA_MISSING_WAIT roi gui phan da co + bao thieu
         loading = bool(stuck) and not (all(a.get("pending") for a in stuck) and waited >= MEDIA_MISSING_WAIT)
         if loading or unfound and waited < MEDIA_MISSING_WAIT:
-            if waited > MEDIA_RELOAD_SECONDS and time.time() - r["reloaded"] > MEDIA_RELOAD_GAP:
-                logger.info(f"{chat['key']}: anh/video chua nap sau {waited:.0f}s, tai lai trang")
-                r["reloaded"] = time.time()
-                muse_sync.reload_chat(fox, chat["url"])
-            return True
+            retries_map = r.setdefault("media_retries", {})
+            n_retries = max(int(retries_map.get(msg["id"], 0)), int(st_retries.get(msg["id"], 0)))
+            max_reloads = 4
+            backoff = min(240.0, max(MEDIA_RELOAD_GAP, 30.0 * (2 ** n_retries)))
+            if n_retries >= max_reloads or waited >= 600.0:
+                titles = ", ".join(a.get("title") or a.get("name") or a["kind"] for a in stuck) or "missing"
+                is_draft = any(re.search(r"(?:^|[-_\s.])(draft|preview|wip|ban[\s_-]*nhap)(?:$|[-_\s.])", str(a.get("title") or a.get("name") or ""), re.I) for a in stuck)
+                logger.warning(
+                    "%s: msg=%s media_unavailable after %d retries (%.0fs), titles=[%s], draft=%s, src=empty",
+                    chat["key"], msg["id"], n_retries, waited, titles, is_draft,
+                )
+                def _mark_unavail(s, _k=chat["key"], _mid=msg["id"], _t=titles, _d=is_draft):
+                    bucket = s.setdefault("media_unavailable", {}).setdefault(_k, {})
+                    bucket[_mid] = {"at": time.time(), "titles": _t[:300], "draft": bool(_d), "state": "media_unavailable"}
+                    (s.get("media_retries") or {}).get(_k, {}).pop(_mid, None)
+                update_state(_mark_unavail)
+                retries_map.pop(msg["id"], None)
+            else:
+                if waited > MEDIA_RELOAD_SECONDS and time.time() - r["reloaded"] > backoff:
+                    logger.info(f"{chat['key']}: anh/video chua nap sau {waited:.0f}s (retry {n_retries + 1}/{max_reloads}, backoff {backoff:.0f}s), tai lai trang")
+                    r["reloaded"] = time.time()
+                    new_cnt = n_retries + 1
+                    retries_map[msg["id"]] = new_cnt
+                    def _save_retry(s, _k=chat["key"], _mid=msg["id"], _n=new_cnt):
+                        s.setdefault("media_retries", {}).setdefault(_k, {})[_mid] = _n
+                    update_state(_save_retry)
+                    muse_sync.reload_chat(fox, chat["url"])
+                return True
         if not msg["text"] and not msg["media"] and not msg.get("choices"):
             if busy:
                 return True

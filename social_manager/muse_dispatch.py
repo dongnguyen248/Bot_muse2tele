@@ -24,6 +24,7 @@ Safety guarantees:
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 import threading
 import uuid
@@ -45,8 +46,44 @@ DISPATCH_LIFECYCLE_STATES = (
     "completed",
     "failed",
     "uncertain",
+    "media_unavailable",
 )
 DISPATCH_TERMINAL_STATES = frozenset({"completed", "failed"})
+
+_DRAFT_MEDIA_RE = re.compile(r"(?:^|[-_\s.])(draft|preview|wip|ban[\s_-]*nhap)(?:$|[-_\s.])", re.IGNORECASE)
+
+
+def is_draft_media(name_or_title: str) -> bool:
+    """Returns True when an attachment filename/title identifies a draft or preview rather than a final video."""
+    return bool(_DRAFT_MEDIA_RE.search(str(name_or_title or "")))
+
+
+def build_continuation_prompt(
+    *,
+    theme: str,
+    missing_scenes: list[str],
+    character_block: str = "",
+    original_job_key: str = "",
+    original_correlation_id: str = "",
+) -> str:
+    """
+    Builds an explicit continuation prompt (Objective C) for after the owner confirms
+    the Muse weekly quota has reset. Never regenerates already-finished scenes from scratch.
+    """
+    scenes_txt = "; ".join(str(s).strip() for s in missing_scenes if str(s).strip())
+    parts = [f"[CONTINUATION — resume saved plan for '{theme}']"]
+    if original_job_key or original_correlation_id:
+        parts.append(f"Parent job: {original_job_key} (correlation: {original_correlation_id}).")
+    parts.append(
+        "Continue from the ALREADY saved voice-over and generation plan. "
+        "Do NOT regenerate completed scenes from scratch."
+    )
+    if scenes_txt:
+        parts.append(f"Finish ONLY the remaining missing scenes: {scenes_txt}.")
+    parts.append("Assemble and return the single FINAL vertical video (9:16, ~30s), NOT a draft preview.")
+    if character_block.strip():
+        parts.append(character_block.strip())
+    return "\n\n".join(parts)
 
 DISPATCH_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS muse_dispatch_log (
@@ -60,6 +97,8 @@ CREATE TABLE IF NOT EXISTS muse_dispatch_log (
     output_path TEXT NOT NULL DEFAULT '',
     qa_status TEXT NOT NULL DEFAULT '',
     qa_notes TEXT NOT NULL DEFAULT '',
+    failure_reason TEXT NOT NULL DEFAULT '',
+    parent_job_key TEXT NOT NULL DEFAULT '',
     dispatched_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -70,6 +109,8 @@ _MIGRATION_COLUMNS = (
     ("output_path", "TEXT NOT NULL DEFAULT ''"),
     ("qa_status", "TEXT NOT NULL DEFAULT ''"),
     ("qa_notes", "TEXT NOT NULL DEFAULT ''"),
+    ("failure_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("parent_job_key", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -147,16 +188,24 @@ class MuseDispatchAdapter:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def _claim(self, job_key: str, profile: str, character_ref: str, files_count: int, correlation_id: str) -> bool:
+    def _claim(
+        self,
+        job_key: str,
+        profile: str,
+        character_ref: str,
+        files_count: int,
+        correlation_id: str,
+        parent_job_key: str = "",
+    ) -> bool:
         ts = _now_iso()
         with self._immediate_tx() as conn:
             cur = conn.execute(
                 """INSERT OR IGNORE INTO muse_dispatch_log(
                        job_key, profile, status, character_ref, files_count,
                        result_summary, correlation_id, output_path, qa_status, qa_notes,
-                       dispatched_at, updated_at
-                   ) VALUES(?, ?, 'dispatching', ?, ?, '', ?, '', '', '', ?, ?)""",
-                (job_key, profile, character_ref[:200], int(files_count), correlation_id, ts, ts),
+                       failure_reason, parent_job_key, dispatched_at, updated_at
+                   ) VALUES(?, ?, 'dispatching', ?, ?, '', ?, '', '', '', '', ?, ?, ?)""",
+                (job_key, profile, character_ref[:200], int(files_count), correlation_id, str(parent_job_key or ""), ts, ts),
             )
             return cur.rowcount == 1
 
@@ -211,8 +260,9 @@ class MuseDispatchAdapter:
         char_files = list((self.character_files_fn(profile) or [])) if self.character_files_fn else []
         char_ref = str(job.get("character_ref") or char_rec.get("description") or "")[:200]
         corr_id = str(job.get("correlation_id") or f"muse-{uuid.uuid4().hex[:12]}")
+        parent_key = str(job.get("parent_job_key") or "").strip()
 
-        if not self._claim(job_key, profile, char_ref, len(char_files), corr_id):
+        if not self._claim(job_key, profile, char_ref, len(char_files), corr_id, parent_job_key=parent_key):
             logger.info("MuseDispatchAdapter: job_key=%s already claimed; skipping duplicate send.", job_key)
             return False
 
@@ -290,6 +340,41 @@ class MuseDispatchAdapter:
             qa_notes=str(qa_note),
         )
         return self.get_record(job_key)
+
+    def mark_external_failure(
+        self,
+        job_key: str,
+        reason: str,
+        *,
+        note: str = "",
+        output_path: str = "",
+    ) -> dict[str, Any] | None:
+        """
+        Records a confirmed external failure (e.g. `external_quota_exhausted`) without
+        overwriting correlation_id, dispatched_at, or prior history, and without classifying
+        a confirmed failure as `uncertain`.
+        """
+        clean_reason = str(reason or "").strip()[:120]
+        if not clean_reason:
+            raise ValueError("reason is required for mark_external_failure")
+        summary = f"{clean_reason}: {note}" if note else clean_reason
+        with self._immediate_tx() as conn:
+            row = conn.execute("SELECT * FROM muse_dispatch_log WHERE job_key=?", (job_key,)).fetchone()
+            if not row:
+                return None
+            if row["status"] == "completed":
+                raise ValueError("Cannot mark an already completed dispatch as failed")
+            conn.execute(
+                """UPDATE muse_dispatch_log
+                   SET status='failed',
+                       failure_reason=?,
+                       result_summary=?,
+                       output_path=CASE WHEN ?!='' THEN ? ELSE output_path END,
+                       updated_at=?
+                   WHERE job_key=?""",
+                (clean_reason, summary[:400], output_path, output_path, _now_iso(), job_key),
+            )
+            return dict(conn.execute("SELECT * FROM muse_dispatch_log WHERE job_key=?", (job_key,)).fetchone())
 
     def reconcile_dispatch(
         self,

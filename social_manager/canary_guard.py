@@ -40,12 +40,17 @@ CREATE TABLE IF NOT EXISTS canary_guards (
     claimed_count INTEGER NOT NULL DEFAULT 0,
     claimed_job_key TEXT NOT NULL DEFAULT '',
     armed_by TEXT NOT NULL DEFAULT 'owner',
+    failure_reason TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT '',
     armed_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     closed_at TEXT NOT NULL DEFAULT ''
 );
 """
+
+_CANARY_MIGRATION_COLUMNS = (
+    ("failure_reason", "TEXT NOT NULL DEFAULT ''"),
+)
 
 
 def _now_iso() -> str:
@@ -84,6 +89,10 @@ class CanaryGuard:
     def _init_db(self) -> None:
         with self._immediate_tx() as conn:
             conn.execute(CANARY_SCHEMA_SQL.strip())
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(canary_guards)").fetchall()}
+            for col, ddl in _CANARY_MIGRATION_COLUMNS:
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE canary_guards ADD COLUMN {col} {ddl}")
 
     def arm(
         self,
@@ -159,11 +168,19 @@ class CanaryGuard:
                 return {"allowed": True, "already_claimed": False, "guard": updated}
             return {"allowed": False, "reason": "canary_limit_reached", "guard": dict(row)}
 
-    def mark_terminal(self, canary_id: str, status: str, *, note: str = "") -> dict[str, Any] | None:
-        """Locks the canary permanently in a terminal state (`completed`, `failed`, `uncertain`)."""
+    def mark_terminal(
+        self,
+        canary_id: str,
+        status: str,
+        *,
+        note: str = "",
+        failure_reason: str = "",
+    ) -> dict[str, Any] | None:
+        """Locks the canary permanently in a terminal state (`completed`, `failed`, `uncertain`, `disarmed`)."""
         st = str(status or "").strip().lower()
         if st not in CANARY_TERMINAL_STATES:
             raise ValueError(f"Invalid terminal canary status '{status}'")
+        reason = str(failure_reason or "").strip()[:120]
         ts = _now_iso()
         with self._immediate_tx() as conn:
             row = conn.execute("SELECT * FROM canary_guards WHERE canary_id=?", (canary_id,)).fetchone()
@@ -173,9 +190,13 @@ class CanaryGuard:
                 return dict(row)
             conn.execute(
                 """UPDATE canary_guards
-                   SET state=?, note=CASE WHEN ?!='' THEN ? ELSE note END, updated_at=?, closed_at=?
+                   SET state=?,
+                       failure_reason=CASE WHEN ?!='' THEN ? ELSE failure_reason END,
+                       note=CASE WHEN ?!='' THEN ? ELSE note END,
+                       updated_at=?,
+                       closed_at=?
                    WHERE canary_id=?""",
-                (st, str(note or "")[:400], str(note or "")[:400], ts, ts, canary_id),
+                (st, reason, reason, str(note or "")[:400], str(note or "")[:400], ts, ts, canary_id),
             )
             return dict(conn.execute("SELECT * FROM canary_guards WHERE canary_id=?", (canary_id,)).fetchone())
 
