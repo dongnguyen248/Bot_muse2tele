@@ -53,6 +53,9 @@ PUBLISH_STATUSES = (
 )
 
 DEFAULT_ROTATION = ("life_philosophy", "fitness")
+DEFAULT_TARGET_DURATION_SECONDS = 30
+DEFAULT_MIN_DURATION_SECONDS = 28
+DEFAULT_MAX_DURATION_SECONDS = 32
 
 DEFAULT_CATEGORIES: dict[str, dict[str, Any]] = {
     "fitness": {
@@ -61,7 +64,7 @@ DEFAULT_CATEGORIES: dict[str, dict[str, Any]] = {
         "per_day": 1,
         "window_hours": [6, 22],
         "seed_themes": [
-            "20-second beginner bodyweight squat form check (no equipment)",
+            "30-second beginner bodyweight squat form check (no equipment)",
             "Low-impact side-step cardio to boost energy without jumping",
             "Wall push-up progression for beginners building upper-body control",
             "Glute bridge activation: slowing down the top pause",
@@ -96,6 +99,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_attempts": 3,
     "retry_backoff_seconds": 300,
     "max_qa_attempts": 2,
+    "target_duration_seconds": DEFAULT_TARGET_DURATION_SECONDS,
+    "min_duration_seconds": DEFAULT_MIN_DURATION_SECONDS,
+    "max_duration_seconds": DEFAULT_MAX_DURATION_SECONDS,
     "rotation_start_date": "2026-12-23",
     "rotation": list(DEFAULT_ROTATION),
     "daily_window_hours": [6, 22],
@@ -248,32 +254,48 @@ def build_category_prompt(
     theme: str,
     topic_label: str,
     character_block: str = "",
+    *,
+    target_duration_seconds: int = DEFAULT_TARGET_DURATION_SECONDS,
+    min_duration_seconds: int | None = None,
+    max_duration_seconds: int | None = None,
 ) -> str:
     """Builds a distinct, category-appropriate video generation prompt reusing the fixed character."""
+    dur = max(10, int(target_duration_seconds or DEFAULT_TARGET_DURATION_SECONDS))
+    min_d = int(min_duration_seconds) if min_duration_seconds is not None else max(1, dur - 2)
+    max_d = int(max_duration_seconds) if max_duration_seconds is not None else (dur + 2)
+    word_low = max(20, int(dur * 2.1))
+    word_high = max(word_low + 8, int(dur * 2.6))
+    t_hook = max(2, round(dur * 4 / 30))
+    t_s1 = max(t_hook + 2, round(dur * 14 / 30))
+    t_s2 = max(t_s1 + 2, round(dur * 24 / 30))
     header = (
         f"[Content Strategy: {category}] Create 1 NEW short vertical video "
-        f"(9:16, 1080x1920, 20-45s) for profile '{profile}' — topic \"{topic_label}\"."
+        f"(9:16, 1080x1920, target {dur}s, acceptable {min_d}-{max_d}s) for profile '{profile}' — topic \"{topic_label}\"."
     )
     if category == "life_philosophy":
         body = (
             f"Theme: {theme}\n"
+            f"Pacing & narration: ~{word_low}-{word_high} spoken words planned naturally for {dur}s (do NOT stretch shorter clips).\n"
             "Tone: calm, reflective, grounded, authentic storytelling (no generic motivational slogans, no toxic positivity, no preachy clichés).\n"
-            "Structure:\n"
-            "- 0-3s hook: a quiet, relatable observation or honest question.\n"
-            "- Middle: one concrete everyday moment or metaphor illustrating the perspective.\n"
-            "- Ending: a thoughtful takeaway line with space to reflect.\n"
-            "Visuals: calm natural lighting, unhurried pacing, clean readable captions, soft ambient audio."
+            "Structure (3 complete scenes + closing beat):\n"
+            f"- 0-{t_hook}s hook: a quiet, relatable observation or honest question.\n"
+            f"- {t_hook}-{t_s1}s scene 1: everyday moment setting the mood and tension.\n"
+            f"- {t_s1}-{t_s2}s scene 2: concrete action or metaphor illustrating the insight.\n"
+            f"- {t_s2}-{dur}s closing: thoughtful takeaway line with space to reflect.\n"
+            "Visuals: calm natural lighting, unhurried pacing, clean readable subtitles synced to speech, soft ambient audio transitions."
         )
     else:
         body = (
             f"Theme: {theme}\n"
+            f"Pacing & narration: ~{word_low}-{word_high} spoken words planned naturally for {dur}s (do NOT stretch shorter clips).\n"
             "Tone: encouraging, practical, beginner-friendly, evidence-aware fitness coach.\n"
             "Safety: NO spot-reduction myths, NO guaranteed rapid weight-loss claims, NO medical advice or unsafe challenges.\n"
-            "Structure:\n"
-            "- 0-3s hook: clear movement preview and practical benefit.\n"
-            "- Middle: slow controlled form cues, breathing reminders, and easy regression option.\n"
-            "- Ending: brief recap encouraging sustainable daily consistency.\n"
-            "Visuals: bright home setting, clear full-body framing, upbeat clean audio, readable captions."
+            "Structure (3 complete scenes + closing beat):\n"
+            f"- 0-{t_hook}s hook: clear movement preview and practical benefit.\n"
+            f"- {t_hook}-{t_s1}s scene 1: setup posture and slow first reps with form cues.\n"
+            f"- {t_s1}-{t_s2}s scene 2: breathing reminder and easy regression option.\n"
+            f"- {t_s2}-{dur}s closing: brief recap encouraging sustainable daily consistency.\n"
+            "Visuals: bright home setting, clear full-body framing, upbeat clean audio transitions, readable subtitles synced to speech."
         )
     parts = [header]
     if character_block.strip():
@@ -408,7 +430,10 @@ class ContentStrategyScheduler:
             if conn.execute("SELECT 1 FROM content_strategy_jobs WHERE job_key=?", (job_key,)).fetchone():
                 return None
             theme = self._pick_theme(conn, profile, category, themes, cur_dt.toordinal())
-            prompt = build_category_prompt(profile, category, theme, topic_label, character_block)
+            prompt = build_category_prompt(
+                profile, category, theme, topic_label, character_block,
+                target_duration_seconds=int(cfg.get("target_duration_seconds") or DEFAULT_TARGET_DURATION_SECONDS),
+            )
             ts = _now_iso()
             cur = conn.execute(
                 """INSERT OR IGNORE INTO content_strategy_jobs(
@@ -459,7 +484,10 @@ class ContentStrategyScheduler:
                     if conn.execute("SELECT 1 FROM content_strategy_jobs WHERE job_key=?", (job_key,)).fetchone():
                         continue
                     theme = self._pick_theme(conn, profile, category, themes, cur_dt.toordinal() + slot - 1)
-                    prompt = build_category_prompt(profile, category, theme, topic_label, character_block)
+                    prompt = build_category_prompt(
+                profile, category, theme, topic_label, character_block,
+                target_duration_seconds=int(cfg.get("target_duration_seconds") or DEFAULT_TARGET_DURATION_SECONDS),
+            )
                     pub_key = f"pub:{profile}:{day}:{category}:{slot}"
                     ts = _now_iso()
                     cur = conn.execute(
