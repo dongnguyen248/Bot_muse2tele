@@ -90,6 +90,12 @@ SOURCE_COMMANDS: list[tuple[str, str]] = [
     ("nguon_delete", "Deactivate reference source (/nguon_delete <id>)"),
 ]
 
+PUBLISHING_COMMANDS: list[tuple[str, str]] = [
+    ("publishing_pending", "List stale or uncertain publishing jobs"),
+    ("publishing_status", "Show status of a publishing job (/publishing_status <job_id>)"),
+    ("publishing_resolve", "Resolve uncertain job (/publishing_resolve <job_id> <status> <evidence>)"),
+]
+
 
 _REG_LOCK = threading.Lock()
 _BOT_REGISTERED_CMDS: "weakref.WeakKeyDictionary[Any, set[str]]" = weakref.WeakKeyDictionary()
@@ -143,6 +149,8 @@ def load_channel_manager_config(path: Path | str | None = None) -> dict[str, Any
             cfg["poll_interval_seconds"] = max(5, int(raw["poll_interval_seconds"]))
         except (TypeError, ValueError):
             pass
+    if isinstance(raw.get("default_profile"), str):
+        cfg["default_profile"] = raw["default_profile"].strip()
     return cfg
 
 
@@ -331,7 +339,10 @@ class DailyManagementReportScheduler:
     def _loop(self) -> None:
         interval = max(5, int(self.config.get("poll_interval_seconds") or 30))
         while not self._stop_event.is_set():
-            self.run_once()
+            try:
+                self.run_once()
+            except Exception:
+                logger.exception("DailyManagementReportScheduler run_once failed; continuing on next interval.")
             self._stop_event.wait(interval)
 
     def stop(self, timeout: float = 5.0) -> None:

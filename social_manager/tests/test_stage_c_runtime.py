@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from social_manager.channel_manager_telegram import (
     CHANNEL_MANAGER_COMMANDS,
+    PUBLISHING_COMMANDS,
     SOURCE_COMMANDS,
     DailyManagementReportScheduler,
     load_channel_manager_config,
@@ -146,8 +147,14 @@ def test_stage_c_muse_telebot_wiring_and_defaults():
         [n for n, _ in SOCIAL_COMMANDS if n not in ("daily_report", "analytics")]
         + [n for n, _ in CHANNEL_MANAGER_COMMANDS]
         + [n for n, _ in SOURCE_COMMANDS if n != "nguon"]
+        + [n for n, _ in PUBLISHING_COMMANDS]
     )
     assert len(menu) == len(set(menu)), f"Duplicate COMMANDS menu entries: {menu}"
+    for pub_cmd in ("publishing_pending", "publishing_status", "publishing_resolve"):
+        assert pub_cmd in menu
+    assert "profile_name=_resolve_cm_profile()" in bot_src
+    assert "PUBLISHING_COMMANDS" in bot_src
+    assert "DailyManagementReportScheduler failed to start" in bot_src
 
     # Scheduler disabled by default
     cfg = load_channel_manager_config()
@@ -157,3 +164,94 @@ def test_stage_c_muse_telebot_wiring_and_defaults():
     assert cfg["video_automation_enabled"] is False
     # Scheduler does not start when disabled
     assert not re.search(r"daily_report_scheduler_enabled[\"']\s*:\s*True", bot_src)
+
+
+def test_sc_m1_scheduler_loop_survives_transient_exception(tmp_path: Path):
+    import threading
+    import time
+
+    um = UnifiedChannelManager(db_path=tmp_path / "sc_m1.db", social_data_dir=tmp_path)
+    calls = []
+    second_hit = threading.Event()
+
+    sched = DailyManagementReportScheduler(
+        um.analytics,
+        um.social,
+        lambda _c: True,
+        config={"analytics_enabled": True, "daily_report_scheduler_enabled": True, "poll_interval_seconds": 5},
+    )
+
+    def flaky_run_once():
+        calls.append(len(calls) + 1)
+        if len(calls) == 1:
+            raise RuntimeError("transient sqlite lock")
+        second_hit.set()
+        return {"status": "ok", "sent": False}
+
+    sched.run_once = flaky_run_once  # type: ignore[method-assign]
+    orig_wait = sched._stop_event.wait
+    sched._stop_event.wait = lambda _t: orig_wait(0.02)  # type: ignore[method-assign]
+
+    assert sched.start() is True
+    assert sched.start() is False  # no duplicate thread
+    assert second_hit.wait(timeout=3.0), f"Loop did not recover after transient error; calls={calls}"
+    sched.stop(timeout=2.0)
+    assert sched.is_running is False
+    assert len(calls) >= 2
+
+
+def test_sc_m2_profile_resolution_and_dashboard_lookup(tmp_path: Path):
+    import json
+    from datetime import datetime, timezone
+
+    # Verify _resolve_cm_profile logic extracted directly from muse_telebot.py (no bot import side effects)
+    bot_src = (Path(__file__).resolve().parent.parent.parent / "muse_telebot" / "muse_telebot.py").read_text(encoding="utf-8")
+    m = re.search(r"(def _resolve_cm_profile\(.*?\n    return \"\"\n)", bot_src, re.S)
+    assert m is not None
+    ns = {
+        "Path": Path,
+        "json": json,
+        "ROOT": tmp_path,
+        "cm_config": {},
+        "mapped_chats": lambda: [],
+        "logger": SimpleNamespace(info=lambda *_a, **_k: None),
+    }
+    exec(m.group(1), ns)
+    resolve = ns["_resolve_cm_profile"]
+
+    # Missing config -> empty fallback
+    assert resolve(cfg={}, post_map_path=tmp_path / "missing.json", mapped_chats_fn=lambda: []) == ""
+
+    pm = tmp_path / "post_map.json"
+    pm.write_text(json.dumps({"profiles": {"Zeta": {}, "Alpha": {}}}), encoding="utf-8")
+    # Fallback to first sorted profile
+    assert resolve(cfg={}, post_map_path=pm, mapped_chats_fn=lambda: []) == "Alpha"
+    # Explicit valid profile wins
+    assert resolve(cfg={"default_profile": "Zeta"}, post_map_path=pm, mapped_chats_fn=lambda: []) == "Zeta"
+    # Invalid explicit profile falls back safely
+    assert resolve(cfg={"default_profile": "NoSuch"}, post_map_path=pm, mapped_chats_fn=lambda: []) == "Alpha"
+
+    # End-to-end /dashboard & /strategy_today use resolved profile
+    um = UnifiedChannelManager(
+        db_path=tmp_path / "sc_m2.db",
+        social_data_dir=tmp_path,
+        strategy_config={"enabled": True, "daily_window_hours": [0, 24], "rotation_start_date": "2026-12-23", "rotation": ["life_philosophy", "fitness"], "categories": {}},
+    )
+    um.strategy.enqueue_rotating_daily_job("Zeta", now=datetime(2026, 12, 23, 10, 0, tzinfo=timezone.utc))
+    bot, _regs, handlers, replies, types_mod = _make_fake_bot()
+    register_channel_manager_handlers(
+        bot,
+        orch=um.social,
+        strategy=um.strategy,
+        analytics=um.analytics,
+        is_admin_fn=lambda u: u.id == 1,
+        types_mod=types_mod,
+        profile_name="Zeta",
+        source_manager=um.sources,
+        publishing_manager=um.publisher,
+        register_source_primary=False,
+    )
+    handlers["dashboard"](SimpleNamespace(text="/dashboard", from_user=SimpleNamespace(id=1)))
+    assert "life_philosophy" in replies[-1]
+    handlers["strategy_today"](SimpleNamespace(text="/strategy_today", from_user=SimpleNamespace(id=1)))
+    assert "life_philosophy" in replies[-1]

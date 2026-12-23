@@ -91,6 +91,7 @@ from social_manager.telegram_ui import SOCIAL_COMMANDS  # noqa: E402
 from social_manager.unified_orchestrator import UnifiedChannelManager  # noqa: E402
 from social_manager.channel_manager_telegram import (  # noqa: E402
     CHANNEL_MANAGER_COMMANDS,
+    PUBLISHING_COMMANDS,
     SOURCE_COMMANDS,
     DailyManagementReportScheduler,
     load_channel_manager_config,
@@ -13820,6 +13821,7 @@ COMMANDS = [
     *[(n, d, "both") for n, d in SOCIAL_COMMANDS if n not in ("daily_report", "analytics")],
     *[(n, d, "both") for n, d in CHANNEL_MANAGER_COMMANDS],
     *[(n, d, "both") for n, d in SOURCE_COMMANDS if n != "nguon"],
+    *[(n, d, "both") for n, d in PUBLISHING_COMMANDS],
 ]
 # Khung "What can this bot do?" (chat rieng trong, toi da 512 ky tu) va mo ta ngan o trang thong tin bot (toi da 120).
 BOT_DESCRIPTION = ("Muse2tele nối các tài khoản Muse (muse.ai) với một nhóm Telegram: mỗi profile FoxProfile có một "
@@ -13984,6 +13986,40 @@ def teamed(fn):
         with muse_team.in_team(team_of_group(chat.id) if chat else None):
             return fn(x)
     return run
+
+
+def _resolve_cm_profile(cfg=None, post_map_path=None, mapped_chats_fn=None) -> str:
+    """Resolve default profile for Channel Manager commands (SC-M2)."""
+    c = cfg if isinstance(cfg, dict) else cm_config
+    pm_path = Path(post_map_path) if post_map_path is not None else (ROOT / "social_post" / "data" / "post_map.json")
+    pm_profiles: list[str] = []
+    if pm_path.is_file():
+        try:
+            raw = json.loads(pm_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("profiles"), dict):
+                pm_profiles = sorted(str(k).strip() for k in raw["profiles"].keys() if str(k).strip())
+        except (OSError, ValueError):
+            pm_profiles = []
+    chat_profiles: list[str] = []
+    mc_fn = mapped_chats_fn if mapped_chats_fn is not None else mapped_chats
+    try:
+        chat_profiles = sorted(
+            str(x.get("profile") or "").strip()
+            for x in (mc_fn() or [])
+            if isinstance(x, dict) and str(x.get("profile") or "").strip()
+        )
+    except Exception:
+        chat_profiles = []
+    known = set(pm_profiles) | set(chat_profiles)
+    explicit = str(c.get("default_profile") or "").strip() if isinstance(c.get("default_profile"), str) else ""
+    if explicit and (not known or explicit in known):
+        return explicit
+    if pm_profiles:
+        return pm_profiles[0]
+    if chat_profiles:
+        return chat_profiles[0]
+    logger.info("No default profile resolved for Channel Manager commands (empty fallback).")
+    return ""
 
 
 def register_handlers():
@@ -14725,6 +14761,7 @@ def register_handlers():
         analytics=channel_manager.analytics,
         is_admin_fn=is_admin,
         types_mod=types,
+        profile_name=_resolve_cm_profile(),
         config=cm_config,
         source_manager=channel_manager.sources,
         publishing_manager=channel_manager.publisher,
@@ -14983,21 +15020,27 @@ def main():
                      args=(lambda: [c["profile"] for c in mapped_chats()], lambda p, ctx: logger.info(f"Auto Allow ({p}): {ctx[:300]}")),
                      daemon=True).start()
     global daily_mgmt_scheduler
+    daily_mgmt_scheduler = None
     if cm_config.get("daily_report_scheduler_enabled") and cm_config.get("analytics_enabled"):
-        def _send_mgmt_chunk(chunk_html: str) -> bool:
-            adm = admin_id()
-            if not adm:
-                return False
-            return bool(send_html(adm, chunk_html))
+        try:
+            def _send_mgmt_chunk(chunk_html: str) -> bool:
+                adm = admin_id()
+                if not adm:
+                    return False
+                return bool(send_html(adm, chunk_html))
 
-        daily_mgmt_scheduler = DailyManagementReportScheduler(
-            channel_manager.analytics,
-            sm_orch,
-            _send_mgmt_chunk,
-            config=cm_config,
-        )
-        if daily_mgmt_scheduler.start():
-            logger.info("DailyManagementReportScheduler started (%s %s).", cm_config.get("report_time"), cm_config.get("timezone"))
+            sched = DailyManagementReportScheduler(
+                channel_manager.analytics,
+                sm_orch,
+                _send_mgmt_chunk,
+                config=cm_config,
+            )
+            if sched.start():
+                daily_mgmt_scheduler = sched
+                logger.info("DailyManagementReportScheduler started (%s %s).", cm_config.get("report_time"), cm_config.get("timezone"))
+        except Exception:
+            daily_mgmt_scheduler = None
+            logger.exception("DailyManagementReportScheduler failed to start; continuing bot polling.")
     else:
         logger.info("DailyManagementReportScheduler disabled (flag=False).")
     if not admin_id():
