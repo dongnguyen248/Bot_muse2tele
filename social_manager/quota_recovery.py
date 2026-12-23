@@ -381,3 +381,41 @@ class MuseQuotaRecoveryMonitor:
             return {"allowed": True, "canary": guard, "prompt": prompt, "parent_job_key": parent_job_key}
         finally:
             self._lock.release()
+
+    def pick_rotating_available_profile(
+        self,
+        profiles: list[str],
+        *,
+        anchor_date: str = "2026-12-23",
+        now: datetime | None = None,
+        allow_unverified: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Deterministically rotates through `profiles` by calendar day (`Asia/Ho_Chi_Minh`)
+        while automatically skipping profiles in `EXHAUSTED`, `SESSION_ERROR`, or `CHECK_ERROR`.
+        """
+        clean = [str(p).strip() for p in profiles if str(p).strip()]
+        if not clean:
+            return {"selected": None, "reason": "no_profiles_configured", "checked": []}
+        cur = (now.astimezone(VN_TZ) if (now and now.tzinfo) else (now.replace(tzinfo=VN_TZ) if now else datetime.now(VN_TZ))).date()
+        try:
+            anchor = datetime.strptime(anchor_date, "%Y-%m-%d").date()
+        except ValueError:
+            anchor = cur
+        start_idx = (cur - anchor).days % len(clean)
+        ordered = [clean[(start_idx + i) % len(clean)] for i in range(len(clean))]
+        checked: list[dict[str, str]] = []
+        blocked_statuses = {"EXHAUSTED", "SESSION_ERROR", "CHECK_ERROR"}
+
+        for prof in ordered:
+            st = self.get_state(prof)
+            status = str(st["status"]) if st else "UNKNOWN"
+            checked.append({"profile": prof, "status": status})
+            if status in blocked_statuses:
+                continue
+            if status == "RECOVERY_CONFIRMED":
+                return {"selected": prof, "reason": status, "checked": checked, "preferred": ordered[0]}
+            if allow_unverified and status in ("AVAILABLE_UNVERIFIED", "UNKNOWN"):
+                return {"selected": prof, "reason": status, "checked": checked, "preferred": ordered[0]}
+
+        return {"selected": None, "reason": "all_profiles_unavailable", "checked": checked, "preferred": ordered[0]}

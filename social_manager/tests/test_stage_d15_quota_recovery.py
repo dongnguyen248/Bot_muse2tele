@@ -193,3 +193,50 @@ def test_continuation_canary_guards_and_reactivation_gates(tmp_path: Path):
     updated = atomic_set_video_automation(cfg_p, True)
     assert updated["video_automation_enabled"] is True
     assert json.loads(cfg_p.read_text(encoding="utf-8"))["video_automation_enabled"] is True
+
+
+def test_pick_rotating_available_profile_alternates_and_skips_exhausted(tmp_path: Path):
+    from datetime import datetime, timezone
+
+    db = tmp_path / "rot.db"
+    mon = MuseQuotaRecoveryMonitor(db_path=db)
+    profs = ["Lieu Nhu Yen", "dacdong.na"]
+
+    # Day 0 (2026-12-23): prefers Lieu Nhu Yen; Day 1 (2026-12-24): prefers dacdong.na
+    d0 = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
+    d1 = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+    assert mon.pick_rotating_available_profile(profs, anchor_date="2026-12-23", now=d0)["selected"] == "Lieu Nhu Yen"
+    assert mon.pick_rotating_available_profile(profs, anchor_date="2026-12-23", now=d1)["selected"] == "dacdong.na"
+
+    # Mark Lieu Nhu Yen EXHAUSTED -> Day 0 skips to dacdong.na
+    mon.check_once("Lieu Nhu Yen", lambda: {
+        "url": "https://muse.ai/",
+        "logged_in": True,
+        "banner_checked": True,
+        "exhausted_banner": "You’ve reached your weekly video generation limit.",
+    })
+    mon.check_once("dacdong.na", lambda: {
+        "url": "https://muse.ai/",
+        "logged_in": True,
+        "banner_checked": True,
+        "exhausted_banner": "",
+    })
+    r0 = mon.pick_rotating_available_profile(profs, anchor_date="2026-12-23", now=d0)
+    assert r0["preferred"] == "Lieu Nhu Yen"
+    assert r0["selected"] == "dacdong.na"
+    assert r0["reason"] == "AVAILABLE_UNVERIFIED"
+
+    # Mark dacdong.na EXHAUSTED too -> returns None
+    mon.check_once("dacdong.na", lambda: {
+        "url": "https://muse.ai/",
+        "logged_in": True,
+        "banner_checked": True,
+        "exhausted_banner": "You’ve reached your weekly video generation limit.",
+    })
+    r_none = mon.pick_rotating_available_profile(profs, anchor_date="2026-12-23", now=d0)
+    assert r_none["selected"] is None
+    assert r_none["reason"] == "all_profiles_unavailable"
+
+    # allow_unverified=False skips AVAILABLE_UNVERIFIED when only unverified exists
+    mon.check_once("dacdong.na", lambda: {"url": "https://muse.ai/", "logged_in": True, "banner_checked": True})
+    assert mon.pick_rotating_available_profile(profs, now=d0, allow_unverified=False)["selected"] is None
