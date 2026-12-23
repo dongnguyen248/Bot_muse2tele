@@ -54,7 +54,7 @@ def test_muse_dispatch_attaches_fixed_character_and_prevents_duplicates(tmp_path
     assert len(sent_calls) == 1
     assert sent_calls[0]["files"] == ["/refs/face1.jpg", "/refs/face2.jpg"]
     assert relays == [("Lieu Nhu Yen:1", {"m1"})]
-    assert adapter.get_record(job["job_key"])["status"] == "dispatched"
+    assert adapter.get_record(job["job_key"])["status"] == "submitted"
 
     # Simulated restart with fresh adapter instance -> MUST NOT send again
     adapter2 = MuseDispatchAdapter(

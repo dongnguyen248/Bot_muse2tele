@@ -308,6 +308,8 @@ class StageDOrchestratorLoop:
     """
     One-shot, exception-safe background loop for the Unified AI Channel Manager (Stage D).
     - Runs daily cycle ONLY when `orchestrator_owner == 'channel_manager'` AND `content_strategy_enabled`.
+    - When `canary_guard` + `canary_id` are supplied, strictly enforces `max_jobs=1`
+      and locks permanently once the canary reaches a terminal state.
     - Ingests analytics JSONL when `analytics_enabled`.
     - Never fabricates videos or posts when `dispatch_fn`/`publish_fn` are not wired.
     """
@@ -321,6 +323,8 @@ class StageDOrchestratorLoop:
         interval_seconds: float = 300.0,
         dispatch_fn: Callable[[dict[str, Any]], bool] | None = None,
         publish_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        canary_guard: Any | None = None,
+        canary_id: str = "",
     ) -> None:
         self.manager = manager
         self.profile = profile
@@ -328,6 +332,8 @@ class StageDOrchestratorLoop:
         self.interval_seconds = max(10.0, float(interval_seconds))
         self.dispatch_fn = dispatch_fn
         self.publish_fn = publish_fn
+        self.canary_guard = canary_guard
+        self.canary_id = str(canary_id or "").strip()
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -340,19 +346,104 @@ class StageDOrchestratorLoop:
     def tick(self, now: datetime | None = None) -> dict[str, Any]:
         if self.manager.get_owner() != "channel_manager":
             return {"status": "blocked_not_owner", "ran": False}
+        if self.canary_guard is not None:
+            if not self.canary_id:
+                return {"status": "canary_not_armed", "ran": False}
+            guard_row = self.canary_guard.get(self.canary_id)
+            if not guard_row:
+                return {"status": "canary_not_found", "ran": False}
+            if guard_row["state"] in ("completed", "failed", "uncertain", "disarmed"):
+                return {"status": f"canary_locked_{guard_row['state']}", "ran": False}
+            # Preview today's job key before claiming/enqueueing a second job
+            today_job = self.manager.strategy.get_today_job(self.profile, now=now)
+            if today_job:
+                claim = self.canary_guard.try_claim(self.canary_id, today_job["job_key"])
+                if not claim.get("allowed"):
+                    return {"status": str(claim.get("reason") or "canary_blocked"), "ran": False}
+            elif guard_row["state"] != "armed" or int(guard_row["claimed_count"]) >= int(guard_row["max_jobs"]):
+                return {"status": "canary_limit_reached", "ran": False}
         out: dict[str, Any] = {"status": "ok", "ran": False}
         if self.config.get("content_strategy_enabled") and self.profile:
-            out["cycle"] = self.manager.run_daily_cycle(
-                self.profile,
-                now=now,
-                dispatch_fn=self.dispatch_fn,
-                qa_fn=validate_video_qa,
-                publish_fn=self.publish_fn,
-            )
-            out["ran"] = bool(out["cycle"].get("ran"))
+            try:
+                cycle = self.manager.run_daily_cycle(
+                    self.profile,
+                    now=now,
+                    dispatch_fn=self._guarded_dispatch if self.canary_guard is not None and self.dispatch_fn is not None else self.dispatch_fn,
+                    qa_fn=validate_video_qa,
+                    publish_fn=self.publish_fn,
+                )
+            except Exception as exc:
+                if self.canary_guard is not None and self.canary_id:
+                    self.canary_guard.mark_terminal(self.canary_id, "uncertain", note=f"tick_exception: {type(exc).__name__}: {exc}")
+                raise
+            out["cycle"] = cycle
+            out["ran"] = bool(cycle.get("ran"))
+            job = cycle.get("job") or {}
+            if self.canary_guard is not None and job:
+                if job.get("status") in ("failed", "uncertain"):
+                    self.canary_guard.mark_terminal(self.canary_id, str(job["status"]), note=str(job.get("last_error") or ""))
+                elif job.get("status") == "completed" and cycle.get("publish_results"):
+                    pub_states = [str((r or {}).get("status") or "") for r in cycle["publish_results"].values()]
+                    if any(s == "uncertain" for s in pub_states):
+                        self.canary_guard.mark_terminal(self.canary_id, "uncertain", note="publish_uncertain")
+                    elif all(s == "published" for s in pub_states):
+                        self.canary_guard.mark_terminal(self.canary_id, "completed", note="all_platforms_published")
+                    elif all(s in ("published", "failed") for s in pub_states):
+                        self.canary_guard.mark_terminal(self.canary_id, "failed", note="partial_or_full_publish_failure")
         if self.config.get("analytics_enabled"):
             out["analytics"] = self.manager.analytics.ingest_stats_dir()
         return out
+
+    def _guarded_dispatch(self, job: dict[str, Any]) -> bool:
+        if self.canary_guard is not None:
+            claim = self.canary_guard.try_claim(self.canary_id, str(job.get("job_key") or ""))
+            if not claim.get("allowed"):
+                return False
+        assert self.dispatch_fn is not None
+        return bool(self.dispatch_fn(job))
+
+    def complete_and_publish(
+        self,
+        job_id: int,
+        video_path: str,
+        *,
+        platforms: list[str] | None = None,
+        qa_fn: Callable[[str], tuple[bool, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Connects finished video -> QA gate -> per-platform publishing -> canary terminal lock."""
+        qa_checker = qa_fn or validate_video_qa
+        try:
+            job = self.manager.strategy.record_generation_result(job_id, video_path=video_path, qa_fn=qa_checker)
+            if not job:
+                return {"status": "job_not_found", "publish_results": {}}
+            if self.dispatch_fn is not None and hasattr(self.dispatch_fn, "complete_generation"):
+                self.dispatch_fn.complete_generation(job["job_key"], video_path, qa_fn=qa_checker)
+            pub_results: dict[str, dict[str, Any]] = {}
+            if job.get("status") == "completed" and job.get("qa_status") == "passed" and self.publish_fn is not None:
+                targets = platforms or ["fanpage", "tiktok", "youtube"]
+                pub_results = self.manager.publisher.publish_content(
+                    job["job_key"],
+                    targets,
+                    self.publish_fn,
+                    profile=self.profile,
+                    video_path=job["video_path"],
+                )
+        except Exception as exc:
+            if self.canary_guard is not None and self.canary_id:
+                self.canary_guard.mark_terminal(self.canary_id, "uncertain", note=f"complete_exception: {type(exc).__name__}: {exc}")
+            raise
+        if self.canary_guard is not None and self.canary_id:
+            if job.get("status") in ("failed", "uncertain"):
+                self.canary_guard.mark_terminal(self.canary_id, str(job["status"]), note=str(job.get("qa_notes") or job.get("last_error") or ""))
+            elif pub_results:
+                pub_states = [str((r or {}).get("status") or "") for r in pub_results.values()]
+                if any(s == "uncertain" for s in pub_states):
+                    self.canary_guard.mark_terminal(self.canary_id, "uncertain", note="publish_uncertain")
+                elif all(s == "published" for s in pub_states):
+                    self.canary_guard.mark_terminal(self.canary_id, "completed", note="all_platforms_published")
+                elif all(s in ("published", "failed") for s in pub_states):
+                    self.canary_guard.mark_terminal(self.canary_id, "failed", note="partial_or_full_publish_failure")
+        return {"status": str(job.get("status")), "job": job, "publish_results": pub_results}
 
     def start(self) -> bool:
         with self._lock:

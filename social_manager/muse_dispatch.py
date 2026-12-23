@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
 """
-Stage D.6 — Real Muse Dispatch Adapter.
+Stage D.6 / D.7-R1 — Durable Real Muse Dispatch Adapter.
 
 Wraps the existing `muse_telebot.py` Muse submission contract:
     ok, result = muse_sync.send(chat, prompt, seen=seen, files=attach)
     if ok:
         relay(chat, tg_target(chat["tg"]), seen)
+
+Durable lifecycle:
+    pending -> dispatching -> submitted -> generating -> completed / failed / uncertain
 
 Safety guarantees:
 - Reuses existing authenticated Muse session (`chat_lookup_fn`).
@@ -14,6 +17,8 @@ Safety guarantees:
   guarantees a daily `job_key` is NEVER submitted to Muse twice, even across restarts.
 - Confirmed `ok=False` -> `failed` (returns False).
 - Exception during `muse_sync.send()` -> `uncertain` (re-raised; NEVER blindly retried).
+- Distinguishes request accepted (`submitted`) from video generation completed (`completed` + QA passed).
+- Reconciles `uncertain` explicitly via `reconcile_dispatch()`.
 """
 
 from __future__ import annotations
@@ -21,6 +26,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +37,17 @@ logger = logging.getLogger(__name__)
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "social_manager.db"
 
+DISPATCH_LIFECYCLE_STATES = (
+    "pending",
+    "dispatching",
+    "submitted",
+    "generating",
+    "completed",
+    "failed",
+    "uncertain",
+)
+DISPATCH_TERMINAL_STATES = frozenset({"completed", "failed"})
+
 DISPATCH_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS muse_dispatch_log (
     job_key TEXT PRIMARY KEY,
@@ -39,10 +56,21 @@ CREATE TABLE IF NOT EXISTS muse_dispatch_log (
     character_ref TEXT NOT NULL DEFAULT '',
     files_count INTEGER NOT NULL DEFAULT 0,
     result_summary TEXT NOT NULL DEFAULT '',
+    correlation_id TEXT NOT NULL DEFAULT '',
+    output_path TEXT NOT NULL DEFAULT '',
+    qa_status TEXT NOT NULL DEFAULT '',
+    qa_notes TEXT NOT NULL DEFAULT '',
     dispatched_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 """
+
+_MIGRATION_COLUMNS = (
+    ("correlation_id", "TEXT NOT NULL DEFAULT ''"),
+    ("output_path", "TEXT NOT NULL DEFAULT ''"),
+    ("qa_status", "TEXT NOT NULL DEFAULT ''"),
+    ("qa_notes", "TEXT NOT NULL DEFAULT ''"),
+)
 
 
 def _now_iso() -> str:
@@ -95,29 +123,75 @@ class MuseDispatchAdapter:
     def _init_db(self) -> None:
         with self._immediate_tx() as conn:
             conn.execute(DISPATCH_SCHEMA_SQL.strip())
+            existing_cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(muse_dispatch_log)").fetchall()
+            }
+            for col, ddl in _MIGRATION_COLUMNS:
+                if col not in existing_cols:
+                    conn.execute(f"ALTER TABLE muse_dispatch_log ADD COLUMN {col} {ddl}")
 
     def get_record(self, job_key: str) -> dict[str, Any] | None:
         with self._immediate_tx() as conn:
             row = conn.execute("SELECT * FROM muse_dispatch_log WHERE job_key=?", (job_key,)).fetchone()
         return dict(row) if row else None
 
-    def _claim(self, job_key: str, profile: str, character_ref: str, files_count: int) -> bool:
+    def list_by_status(self, statuses: tuple[str, ...] | list[str]) -> list[dict[str, Any]]:
+        st = tuple(statuses)
+        if not st:
+            return []
+        marks = ",".join("?" for _ in st)
+        with self._immediate_tx() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM muse_dispatch_log WHERE status IN ({marks}) ORDER BY updated_at ASC",
+                st,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _claim(self, job_key: str, profile: str, character_ref: str, files_count: int, correlation_id: str) -> bool:
         ts = _now_iso()
         with self._immediate_tx() as conn:
             cur = conn.execute(
                 """INSERT OR IGNORE INTO muse_dispatch_log(
                        job_key, profile, status, character_ref, files_count,
-                       result_summary, dispatched_at, updated_at
-                   ) VALUES(?, ?, 'submitting', ?, ?, '', ?, ?)""",
-                (job_key, profile, character_ref[:200], int(files_count), ts, ts),
+                       result_summary, correlation_id, output_path, qa_status, qa_notes,
+                       dispatched_at, updated_at
+                   ) VALUES(?, ?, 'dispatching', ?, ?, '', ?, '', '', '', ?, ?)""",
+                (job_key, profile, character_ref[:200], int(files_count), correlation_id, ts, ts),
             )
             return cur.rowcount == 1
 
-    def _update(self, job_key: str, status: str, summary: str = "") -> None:
+    def _update(
+        self,
+        job_key: str,
+        status: str,
+        summary: str = "",
+        *,
+        correlation_id: str = "",
+        output_path: str = "",
+        qa_status: str = "",
+        qa_notes: str = "",
+    ) -> None:
         with self._immediate_tx() as conn:
             conn.execute(
-                "UPDATE muse_dispatch_log SET status=?, result_summary=?, updated_at=? WHERE job_key=?",
-                (status, str(summary or "")[:400], _now_iso(), job_key),
+                """UPDATE muse_dispatch_log
+                   SET status=?,
+                       result_summary=CASE WHEN ?!='' THEN ? ELSE result_summary END,
+                       correlation_id=CASE WHEN ?!='' THEN ? ELSE correlation_id END,
+                       output_path=CASE WHEN ?!='' THEN ? ELSE output_path END,
+                       qa_status=CASE WHEN ?!='' THEN ? ELSE qa_status END,
+                       qa_notes=CASE WHEN ?!='' THEN ? ELSE qa_notes END,
+                       updated_at=?
+                   WHERE job_key=?""",
+                (
+                    status,
+                    str(summary or "")[:400], str(summary or "")[:400],
+                    correlation_id, correlation_id,
+                    output_path, output_path,
+                    qa_status, qa_status,
+                    str(qa_notes or "")[:400], str(qa_notes or "")[:400],
+                    _now_iso(),
+                    job_key,
+                ),
             )
 
     def __call__(self, job: dict[str, Any]) -> bool:
@@ -136,8 +210,9 @@ class MuseDispatchAdapter:
         char_rec = (self.character_fn(profile) or {}) if self.character_fn else {}
         char_files = list((self.character_files_fn(profile) or [])) if self.character_files_fn else []
         char_ref = str(job.get("character_ref") or char_rec.get("description") or "")[:200]
+        corr_id = str(job.get("correlation_id") or f"muse-{uuid.uuid4().hex[:12]}")
 
-        if not self._claim(job_key, profile, char_ref, len(char_files)):
+        if not self._claim(job_key, profile, char_ref, len(char_files), corr_id):
             logger.info("MuseDispatchAdapter: job_key=%s already claimed; skipping duplicate send.", job_key)
             return False
 
@@ -156,10 +231,93 @@ class MuseDispatchAdapter:
             self._update(job_key, "failed", str(result))
             return False
 
-        self._update(job_key, "dispatched", str(result))
+        # Request accepted by Muse (NOT yet generation completed!).
+        self._update(job_key, "submitted", str(result), correlation_id=corr_id)
         if self.relay_fn is not None:
             try:
                 self.relay_fn(chat, seen)
             except Exception:
-                logger.exception("MuseDispatchAdapter relay failed for job_key=%s (dispatch succeeded).", job_key)
+                logger.exception("MuseDispatchAdapter relay failed for job_key=%s (submission accepted).", job_key)
         return True
+
+    def mark_generating(self, job_key: str, *, note: str = "") -> dict[str, Any] | None:
+        """Transitions `submitted` -> `generating` once generation progress is observed."""
+        with self._immediate_tx() as conn:
+            cur = conn.execute(
+                """UPDATE muse_dispatch_log
+                   SET status='generating',
+                       result_summary=CASE WHEN ?!='' THEN ? ELSE result_summary END,
+                       updated_at=?
+                   WHERE job_key=? AND status='submitted'""",
+                (str(note or "")[:400], str(note or "")[:400], _now_iso(), job_key),
+            )
+            if cur.rowcount != 1:
+                row = conn.execute("SELECT * FROM muse_dispatch_log WHERE job_key=?", (job_key,)).fetchone()
+                return dict(row) if row else None
+            return dict(conn.execute("SELECT * FROM muse_dispatch_log WHERE job_key=?", (job_key,)).fetchone())
+
+    def complete_generation(
+        self,
+        job_key: str,
+        video_path: str,
+        *,
+        qa_fn: Callable[[str], tuple[bool, str]] | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Records a finished video file and runs QA before transitioning to `completed`.
+        - Missing file or QA failure -> `failed` (never eligible for publishing).
+        """
+        rec = self.get_record(job_key)
+        if not rec:
+            return None
+        if rec["status"] not in ("submitted", "generating"):
+            return rec
+
+        vp = Path(str(video_path or ""))
+        if not vp.is_file() or vp.stat().st_size == 0:
+            self._update(job_key, "failed", "missing_or_empty_video", output_path=str(vp), qa_status="failed", qa_notes="output file missing or empty")
+            return self.get_record(job_key)
+
+        qa_ok, qa_note = qa_fn(str(vp)) if qa_fn else (True, "qa_passed")
+        final_status = "completed" if qa_ok else "failed"
+        qa_st = "passed" if qa_ok else "failed"
+        self._update(
+            job_key,
+            final_status,
+            f"generation_{final_status}: {qa_note}",
+            output_path=str(vp),
+            qa_status=qa_st,
+            qa_notes=str(qa_note),
+        )
+        return self.get_record(job_key)
+
+    def reconcile_dispatch(
+        self,
+        job_key: str,
+        new_status: str,
+        *,
+        note: str,
+        output_path: str = "",
+    ) -> dict[str, Any] | None:
+        """Explicit owner/operator reconciliation of `uncertain` or `dispatching` records."""
+        target = str(new_status or "").strip().lower()
+        if target not in ("submitted", "generating", "completed", "failed"):
+            raise ValueError(f"Invalid reconcile target status '{new_status}'")
+        if not str(note or "").strip():
+            raise ValueError("note is required to reconcile a dispatch record")
+        with self._immediate_tx() as conn:
+            row = conn.execute("SELECT * FROM muse_dispatch_log WHERE job_key=?", (job_key,)).fetchone()
+            if not row:
+                return None
+            if row["status"] not in ("uncertain", "dispatching"):
+                raise ValueError(f"Can only reconcile 'uncertain' or 'dispatching', got '{row['status']}'")
+            conn.execute(
+                """UPDATE muse_dispatch_log
+                   SET status=?,
+                       result_summary=?,
+                       output_path=CASE WHEN ?!='' THEN ? ELSE output_path END,
+                       updated_at=?
+                   WHERE job_key=?""",
+                (target, f"reconciled: {note}"[:400], output_path, output_path, _now_iso(), job_key),
+            )
+            return dict(conn.execute("SELECT * FROM muse_dispatch_log WHERE job_key=?", (job_key,)).fetchone())
