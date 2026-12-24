@@ -15086,8 +15086,18 @@ def main():
         and channel_manager.get_owner() == "channel_manager"
     ):
         try:
-            from social_manager.quota_recovery import MuseQuotaRecoveryMonitor
-            _quota_mon = MuseQuotaRecoveryMonitor(db_path=channel_manager.strategy.db_path)
+            from social_manager.quota_recovery import MuseQuotaRecoveryMonitor, inspect_running_profile_quota
+
+            def _notify_quota_admin(msg: str) -> bool:
+                adm = admin_id()
+                if not adm:
+                    return False
+                return bool(send_html(adm, f"<pre>{html.escape(msg)}</pre>"))
+
+            _quota_mon = MuseQuotaRecoveryMonitor(
+                db_path=channel_manager.strategy.db_path,
+                notify_fn=_notify_quota_admin,
+            )
 
             def _pick_profile(_job: dict) -> str | None:
                 profs = list(cm_config.get("muse_profiles") or [])
@@ -15123,6 +15133,9 @@ def main():
                 canary_guard=_canary_guard,
                 canary_id=_canary_id,
                 video_queue_root=ROOT / "Videos" / "downloads" / "social_queue",
+                quota_monitor=_quota_mon,
+                quota_snapshot_fn=inspect_running_profile_quota,
+                quota_reassess_interval_seconds=86400.0,
             )
             if _sd_loop.start():
                 stage_d_loop = _sd_loop

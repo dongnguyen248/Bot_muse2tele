@@ -304,6 +304,9 @@ class StageDOrchestratorLoop:
         canary_id: str = "",
         expected_epoch: int | None = None,
         video_queue_root: Path | str | None = None,
+        quota_monitor: Any | None = None,
+        quota_snapshot_fn: Callable[[str], dict[str, Any] | None] | None = None,
+        quota_reassess_interval_seconds: float = 86400.0,
     ) -> None:
         self.manager = manager
         self.profile = profile
@@ -315,6 +318,9 @@ class StageDOrchestratorLoop:
         self.canary_id = str(canary_id or "").strip()
         self.expected_epoch = int(expected_epoch) if expected_epoch is not None else None
         self.video_queue_root = Path(video_queue_root) if video_queue_root else None
+        self.quota_monitor = quota_monitor
+        self.quota_snapshot_fn = quota_snapshot_fn
+        self.quota_reassess_interval_seconds = float(quota_reassess_interval_seconds)
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -386,6 +392,21 @@ class StageDOrchestratorLoop:
                         self.canary_guard.mark_terminal(self.canary_id, "failed", note="partial_or_full_publish_failure")
         if self.config.get("analytics_enabled"):
             out["analytics"] = self.manager.analytics.ingest_stats_dir()
+        if self.quota_monitor is not None and self.quota_snapshot_fn is not None:
+            profs = [str(p).strip() for p in (self.config.get("muse_profiles") or ([self.profile] if self.profile else [])) if str(p).strip()]
+            if profs:
+                try:
+                    out["quota_reassessment"] = self.quota_monitor.reassess_profiles(
+                        profs,
+                        self.quota_snapshot_fn,
+                        min_interval_seconds=self.quota_reassess_interval_seconds,
+                        now=now,
+                    )
+                except Exception as exc:
+                    logging.getLogger(__name__).exception(
+                        "StageDOrchestratorLoop quota reassessment failed; continuing loop."
+                    )
+                    out["quota_reassessment_error"] = f"{type(exc).__name__}: {exc}"[:200]
         return out
 
     def _try_complete_pending_dispatch(self, now: datetime | None = None) -> dict[str, Any] | None:
