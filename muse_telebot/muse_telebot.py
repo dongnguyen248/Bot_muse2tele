@@ -15089,7 +15089,7 @@ def main():
             from social_manager.quota_recovery import MuseQuotaRecoveryMonitor
             _quota_mon = MuseQuotaRecoveryMonitor(db_path=channel_manager.strategy.db_path)
 
-            def _pick_profile(_job: dict[str, Any]) -> str | None:
+            def _pick_profile(_job: dict) -> str | None:
                 profs = list(cm_config.get("muse_profiles") or [])
                 if not profs:
                     return _resolve_cm_profile() or None
