@@ -326,23 +326,60 @@ class FoxProfilePublishingCallback:
         self.post_map_path = Path(post_map_path) if post_map_path else (base / "post_map.json")
         self.plans_dir = Path(plans_dir) if plans_dir else (base / "jobs")
 
-    def _load_profile_map(self, profile: str) -> dict[str, Any]:
+    def _load_profile_map(self, profile: str) -> tuple[str, dict[str, Any]]:
         if not self.post_map_path.is_file():
-            return {}
+            return profile, {}
         try:
             raw = json.loads(self.post_map_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return {}
-        profiles = raw.get("profiles") if isinstance(raw, dict) else {}
-        entry = (profiles or {}).get(profile) if isinstance(profiles, dict) else {}
-        return dict(entry) if isinstance(entry, dict) else {}
+            return profile, {}
+        if not isinstance(raw, dict):
+            return profile, {}
+        profiles = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else {}
+        entry = profiles.get(profile)
+        if isinstance(entry, dict) and entry:
+            return profile, dict(entry)
+        # Fallback: resolve routed Muse profile (e.g. dacdong.na / dacdong.hcm) to owning authenticated profile
+        routes = raw.get("routes") if isinstance(raw.get("routes"), dict) else {}
+        route = routes.get(profile)
+        if isinstance(route, dict):
+            want_fp = set(str(x) for x in (route.get("fanpage") or []))
+            want_tt = set(str(x) for x in (route.get("tiktok") or []))
+            want_yt = set(str(x) for x in (route.get("youtube") or []))
+            for owner_name, owner_cfg in profiles.items():
+                if not isinstance(owner_cfg, dict):
+                    continue
+                fp_ids = {str(fp.get("id")) for fp in (owner_cfg.get("fanpages") or []) if isinstance(fp, dict) and fp.get("id")}
+                tt_id = str(owner_cfg.get("tiktok") or "")
+                yt_id = str(owner_cfg.get("youtube") or "")
+                if (want_fp and want_fp & fp_ids) or (want_tt and tt_id in want_tt) or (want_yt and yt_id in want_yt):
+                    return str(owner_name), dict(owner_cfg)
+        return profile, {}
+
+    @staticmethod
+    def _load_post_json_caption(video_path: str, platform: str) -> str:
+        if not video_path:
+            return ""
+        vp = Path(video_path)
+        meta_path = vp.with_suffix(".post.json")
+        if not meta_path.is_file():
+            return ""
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
+        if not isinstance(meta, dict):
+            return ""
+        if platform == "fanpage":
+            return str(meta.get("facebook") or meta.get("description") or meta.get("title") or "")
+        return ""
 
     def __call__(self, job: dict[str, Any]) -> dict[str, Any]:
         plat = _norm_platform(job.get("platform") or "")
         profile = str(job.get("profile") or "").strip()
         video_path = str(job.get("video_path") or "").strip()
         content_id = str(job.get("content_id") or "job").strip()
-        pm = self._load_profile_map(profile)
+        auth_profile, pm = self._load_profile_map(profile)
         kwargs: dict[str, Any] = {}
 
         if plat == "fanpage":
@@ -353,7 +390,8 @@ class FoxProfilePublishingCallback:
                 return {"ok": False, "status": "failed", "error": "missing_video_path"}
             page_name = str(fanpages[0]["name"])
             safe_cid = re.sub(r"[^A-Za-z0-9_.-]+", "_", content_id).strip("_") or "job"
-            plan = build_fanpage_plan(page=page_name, video_file=video_path, video_caption=str(job.get("caption") or ""))
+            caption = str(job.get("caption") or "").strip() or self._load_post_json_caption(video_path, "fanpage")
+            plan = build_fanpage_plan(page=page_name, video_file=video_path, video_caption=caption)
             plan_path = write_fanpage_plan(plan, self.plans_dir / f"cm_{safe_cid}_fanpage.json")
             kwargs["plan_path"] = str(plan_path)
             kwargs["only_pages"] = [page_name]
@@ -370,7 +408,9 @@ class FoxProfilePublishingCallback:
         else:
             return {"ok": False, "status": "failed", "error": f"unsupported_platform_{plat}"}
 
-        res = self.executor(job, **kwargs)
+        exec_job = dict(job)
+        exec_job["profile"] = auth_profile
+        res = self.executor(exec_job, **kwargs)
         if res.get("ok") and not res.get("url"):
             extracted = extract_published_url(res.get("output") or res.get("error") or "")
             if extracted:

@@ -15086,12 +15086,26 @@ def main():
         and channel_manager.get_owner() == "channel_manager"
     ):
         try:
+            from social_manager.quota_recovery import MuseQuotaRecoveryMonitor
+            _quota_mon = MuseQuotaRecoveryMonitor(db_path=channel_manager.strategy.db_path)
+
+            def _pick_profile(_job: dict[str, Any]) -> str | None:
+                profs = list(cm_config.get("muse_profiles") or [])
+                if not profs:
+                    return _resolve_cm_profile() or None
+                pick = _quota_mon.pick_rotating_available_profile(
+                    profs,
+                    anchor_date=str(cm_config.get("muse_rotation_anchor_date") or "2026-12-23"),
+                )
+                return pick.get("selected")
+
             _muse_adapter = MuseDispatchAdapter(
                 chat_lookup_fn=lambda p: next((c for c in mapped_chats() if c.get("profile") == p), None),
                 muse_send_fn=muse_sync.send,
                 character_fn=profile_character,
                 character_files_fn=profile_character_files,
                 relay_fn=lambda c, seen: relay(c, tg_target(c["tg"]), seen),
+                profile_picker_fn=_pick_profile,
             )
             _pub_exec = FoxProfileSubprocessExecutor(
                 acquire_slot_fn=lambda label: net_slot.acquire(label, wait=0),
@@ -15108,6 +15122,7 @@ def main():
                 publish_fn=_pub_cb,
                 canary_guard=_canary_guard,
                 canary_id=_canary_id,
+                video_queue_root=ROOT / "Videos" / "downloads" / "social_queue",
             )
             if _sd_loop.start():
                 stage_d_loop = _sd_loop

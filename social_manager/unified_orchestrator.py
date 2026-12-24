@@ -303,6 +303,7 @@ class StageDOrchestratorLoop:
         canary_guard: Any | None = None,
         canary_id: str = "",
         expected_epoch: int | None = None,
+        video_queue_root: Path | str | None = None,
     ) -> None:
         self.manager = manager
         self.profile = profile
@@ -313,6 +314,7 @@ class StageDOrchestratorLoop:
         self.canary_guard = canary_guard
         self.canary_id = str(canary_id or "").strip()
         self.expected_epoch = int(expected_epoch) if expected_epoch is not None else None
+        self.video_queue_root = Path(video_queue_root) if video_queue_root else None
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -351,6 +353,11 @@ class StageDOrchestratorLoop:
                 return {"status": "canary_limit_reached", "ran": False}
         out: dict[str, Any] = {"status": "ok", "ran": False}
         if self.config.get("content_strategy_enabled") and self.profile:
+            # First reconcile any previously dispatched job whose finished non-draft MP4 has arrived on disk.
+            if self.video_queue_root is not None:
+                auto_done = self._try_complete_pending_dispatch(now=now)
+                if auto_done is not None:
+                    out["auto_completed"] = auto_done
             try:
                 cycle = self.manager.run_daily_cycle(
                     self.profile,
@@ -380,6 +387,61 @@ class StageDOrchestratorLoop:
         if self.config.get("analytics_enabled"):
             out["analytics"] = self.manager.analytics.ingest_stats_dir()
         return out
+
+    def _try_complete_pending_dispatch(self, now: datetime | None = None) -> dict[str, Any] | None:
+        """Scans `video_queue_root/<dispatch_profile>/` for a finished non-draft MP4 matching a dispatched job."""
+        if not self.video_queue_root or not self.video_queue_root.is_dir():
+            return None
+        with self.manager.strategy._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM content_strategy_jobs WHERE profile=? AND status='dispatched' ORDER BY id DESC LIMIT 1",
+                (self.profile,),
+            ).fetchone()
+            if not row:
+                return None
+            job = dict(row)
+            has_log = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='muse_dispatch_log'").fetchone()
+            if not has_log:
+                return None
+            disp = conn.execute("SELECT * FROM muse_dispatch_log WHERE job_key=?", (job["job_key"],)).fetchone()
+            if not disp:
+                return None
+            disp = dict(disp)
+        if str(disp.get("status") or "") not in ("submitted", "generating"):
+            return None
+        try:
+            disp_ts = datetime.fromisoformat(str(disp.get("dispatched_at") or "")).timestamp()
+        except ValueError:
+            return None
+        target_dir = self.video_queue_root / str(disp.get("profile") or self.profile)
+        if not target_dir.is_dir():
+            return None
+        cur_ts = (now.timestamp() if now is not None else datetime.now().timestamp())
+        candidates: list[Path] = []
+        for mp4 in target_dir.iterdir():
+            if not mp4.is_file() or mp4.suffix.lower() not in ALLOWED_VIDEO_EXTS:
+                continue
+            if is_draft_media(mp4.name):
+                continue
+            st = mp4.stat()
+            if st.st_size < 1_000_000:
+                continue
+            if st.st_mtime <= disp_ts:
+                continue
+            if cur_ts - st.st_mtime < 10.0:
+                continue
+            if not mp4.with_suffix(".post.json").is_file():
+                continue
+            candidates.append(mp4)
+        if not candidates:
+            return None
+        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        chosen = candidates[0]
+        logging.getLogger(__name__).info(
+            "StageDOrchestratorLoop auto-completing job_id=%s key=%s with %s",
+            job["id"], job["job_key"], chosen,
+        )
+        return self.complete_and_publish(int(job["id"]), str(chosen))
 
     def _guarded_dispatch(self, job: dict[str, Any]) -> bool:
         if self.canary_guard is not None:

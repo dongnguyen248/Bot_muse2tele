@@ -136,6 +136,7 @@ class MuseDispatchAdapter:
         character_fn: Callable[[str], dict[str, Any]] | None = None,
         character_files_fn: Callable[[str], list[str]] | None = None,
         relay_fn: Callable[[dict[str, Any], set[Any]], None] | None = None,
+        profile_picker_fn: Callable[[dict[str, Any]], str | None] | None = None,
     ) -> None:
         self.db_path = Path(db_path) if db_path else DEFAULT_DB_PATH
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -144,6 +145,7 @@ class MuseDispatchAdapter:
         self.character_fn = character_fn
         self.character_files_fn = character_files_fn
         self.relay_fn = relay_fn
+        self.profile_picker_fn = profile_picker_fn
         self._lock = threading.RLock()
         self._init_db()
 
@@ -253,6 +255,12 @@ class MuseDispatchAdapter:
         """Dispatch callback compatible with `ContentStrategyScheduler.dispatch_next(fn)`."""
         job_key = str(job.get("job_key") or "").strip()
         profile = str(job.get("profile") or "").strip()
+        if self.profile_picker_fn is not None:
+            picked = self.profile_picker_fn(job)
+            if not picked:
+                logger.warning("MuseDispatchAdapter: no available rotating profile for job_key=%s", job_key)
+                return False
+            profile = str(picked).strip()
         prompt = str(job.get("prompt") or "").strip()
         if not job_key or not profile or not prompt:
             return False
