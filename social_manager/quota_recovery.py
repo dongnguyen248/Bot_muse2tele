@@ -91,7 +91,7 @@ def inspect_running_profile_quota(
                 target_tab = idx
                 break
         fb.tab = target_tab
-        info = fb.evaluate(_READONLY_QUOTA_DOM_JS)
+        info = fb.evaluate(_READONLY_QUOTA_DOM_JS, timeout=20)
         if not isinstance(info, dict):
             return {"profile": profile, "browser_running": True, "error": "invalid_dom_response", "inspected_at": inspected_at}
         return {

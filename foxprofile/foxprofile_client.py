@@ -158,8 +158,8 @@ class FoxProfileBrowser:
     def navigate(self, url, wait_until="load"):
         return self._page("POST", "navigate", json={"url": url, "wait_until": wait_until})
 
-    def evaluate(self, script):
-        return self._page("POST", "evaluate", json={"script": script})["result"]
+    def evaluate(self, script, timeout=90):
+        return self._page("POST", "evaluate", timeout=timeout, json={"script": script})["result"]
 
     def url(self):
         return self.evaluate("() => location.href")

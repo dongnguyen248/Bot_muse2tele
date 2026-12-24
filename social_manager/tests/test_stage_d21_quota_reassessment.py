@@ -24,6 +24,7 @@ class _FakeBrowser:
         self.tab = None
         self.launch_called = False
         self.eval_calls = 0
+        self.eval_timeouts = []
 
     def is_running(self):
         return self._running
@@ -37,8 +38,9 @@ class _FakeBrowser:
             raise self._raise_err
         return self._tabs
 
-    def evaluate(self, _js):
+    def evaluate(self, _js, timeout=90):
         self.eval_calls += 1
+        self.eval_timeouts.append(timeout)
         if self._raise_err:
             raise self._raise_err
         return self._dom
@@ -185,3 +187,49 @@ def test_reassess_profiles_blocks_overlapping_concurrent_check(tmp_path: Path):
     release.set()
     t.join()
     assert r2[0]["status"] == "skipped_concurrent" and r2[0]["skipped"] is True
+
+
+def test_foxprofile_evaluate_timeout_default_and_scoped_quota_timeout():
+    import sys
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "foxprofile"))
+    from foxprofile_client import FoxProfileBrowser
+
+    seen_timeouts = []
+
+    class _FakeSession:
+        def __init__(self):
+            self.headers = {}
+
+        def request(self, _method, _url, timeout=None, **_kw):
+            seen_timeouts.append(timeout)
+            return SimpleNamespace(ok=True, status_code=200, json=lambda: {"result": {"ok": True}})
+
+    fb = FoxProfileBrowser("Lieu Nhu Yen")
+    fb._http = _FakeSession()
+
+    # Default remains 90s for existing callers
+    fb.evaluate("() => 1")
+    assert seen_timeouts[-1] == 90
+
+    # Explicit timeout=20 propagates directly to requests.Session.request()
+    fb.evaluate("() => 1", timeout=20)
+    assert seen_timeouts[-1] == 20
+
+    # Quota inspection passes timeout=20 explicitly and never launches browser
+    fake_run = _FakeBrowser(
+        running=True,
+        dom={"url": "https://muse.ai/", "logged_in": True, "banner_checked": True},
+    )
+    snap_ok = inspect_running_profile_quota("Lieu Nhu Yen", browser_factory=lambda _p: fake_run)
+    assert fake_run.eval_timeouts == [20]
+    assert fake_run.launch_called is False
+    assert snap_ok["inspected_at"]
+
+    # Timeout error becomes CHECK_ERROR (never EXHAUSTED / RECOVERY_CONFIRMED)
+    fake_to = _FakeBrowser(running=True, raise_err=TimeoutError("read timed out"))
+    snap_to = inspect_running_profile_quota("Lieu Nhu Yen", browser_factory=lambda _p: fake_to)
+    assert snap_to["inspected_at"]
+    st, _, err = classify_quota_ui(snap_to)
+    assert st == "CHECK_ERROR" and "read timed out" in err
