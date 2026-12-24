@@ -138,13 +138,14 @@ def build_fanpage_plan(
     photo_caption: str = "",
     video_cover: str = "",
     video_delay_hours: float = 0,
+    video_at: str = "",
 ) -> list[dict[str, Any]]:
     """Builds and validates a `fanpage_jobs`-compatible JSON plan for `fanpage_post.py --plan`."""
     if not str(page or "").strip():
         raise ValueError("fanpage plan requires non-empty 'page'")
     if not str(video_file or "").strip():
         raise ValueError("fanpage plan requires non-empty 'video_file'")
-    return [{
+    job: dict[str, Any] = {
         "page": str(page).strip(),
         "photo_files": list(photo_files or []),
         "photo_caption": str(photo_caption or ""),
@@ -154,7 +155,10 @@ def build_fanpage_plan(
         "video_delay_hours": video_delay_hours,
         "photo_status": "done" if not photo_files else "pending",
         "video_status": "pending",
-    }]
+    }
+    if not photo_files:
+        job["video_at"] = str(video_at or datetime.now().isoformat(timespec="minutes"))
+    return [job]
 
 
 def write_fanpage_plan(plan: list[dict[str, Any]], dest_path: Path | str) -> Path:
