@@ -301,7 +301,10 @@ def build_category_prompt(
     if character_block.strip():
         parts.append(character_block.strip())
     parts.append(body)
-    parts.append(f'Output: submit VIDEO: <file.mp4> - <link> and POSTKIT with "topic": "{topic_label}".')
+    parts.append(
+        f'Output: submit VIDEO: <file.mp4> - <link> and POSTKIT with "topic": "{topic_label}". '
+        "End each caption (tiktok, facebook, description) with 1 natural, conversational closing question or soft CTA inviting viewers to comment."
+    )
     return "\n\n".join(parts)
 
 

@@ -92,9 +92,28 @@ def when(p):
     return d.strftime("%d/%m %H:%M") if "T" in at else d.strftime("%d/%m")
 
 
+def _looks_like_slug(title):
+    """True neu tieu de giong ten file/slug (vd 'quiet-discipline-builds-lasting-freedom')."""
+    t = str(title or "").strip().rstrip("…")
+    if len(t) < 12 or any(c.isspace() for c in t):
+        return False
+    return bool(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+){2,}-?", t))
+
+
+def is_caption_lost(p, platform=""):
+    if p.get("caption_lost"):
+        return True
+    if platform in ("tiktok", "youtube"):
+        return _looks_like_slug(p.get("title"))
+    return False
+
+
 def age_hours(p, now):
+    at = p.get("at") or ""
+    if "T" not in at:
+        return None  # chi co ngay (khong co gio): tranh bao nham bai moi dang la > 6 gio
     try:
-        return (now - datetime.fromisoformat(p.get("at") or "")).total_seconds() / 3600
+        return (now - datetime.fromisoformat(at)).total_seconds() / 3600
     except ValueError:
         return None
 
@@ -161,7 +180,7 @@ def platform_block(pl, old, now, notes):
         bits.append(f"💬{fmt(p.get('comments'))}")
         if p.get("shares"):
             bits.append(f"↗️{fmt(p['shares'])}")
-        flag = " ⚠️mất caption" if p.get("caption_lost") else ""
+        flag = " ⚠️mất caption" if is_caption_lost(p, pl["platform"]) else ""
         lines.append(f"{i}. <code>{when(p)}</code> {' '.join(bits)} · {title}{flag}")
 
     # ---- nhan xet ----
@@ -178,10 +197,20 @@ def platform_block(pl, old, now, notes):
     if stuck:
         notes.append(f"🧊 {name}: {len(stuck)}/{len(posts)} bài đăng hơn {ZERO_VIEW_HOURS} giờ vẫn 0 view — kiểm tra "
                      "bài có bị hạn chế / ẩn, hoặc đổi giờ đăng, hook 3 giây đầu, hashtag")
-    lost = [p for p in posts if p.get("caption_lost")]
+    lost = [p for p in posts if is_caption_lost(p, pl["platform"])]
     if lost:
-        notes.append(f"⚠️ {name}: {len(lost)} video mất caption/hashtag (mô tả chỉ là tên file) — sửa mô tả trong "
-                     "TikTok Studio, caption ảnh hưởng nhiều tới phân phối")
+        studio = "TikTok Studio" if pl["platform"] == "tiktok" else ("YouTube Studio" if pl["platform"] == "youtube" else "Studio")
+        notes.append(f"⚠️ {name}: {len(lost)} video mất caption/tiêu đề (đang dùng tên file/slug) — sửa mô tả "
+                     f"và hashtag trong {studio}, tiêu đề ảnh hưởng mạnh tới phân phối")
+    title_counts = {}
+    for p in posts:
+        norm_t = " ".join((p.get("title") or "").lower().split())
+        if len(norm_t) >= 15:
+            title_counts[norm_t] = title_counts.get(norm_t, 0) + 1
+    dup_groups = sum(1 for c in title_counts.values() if c >= 2)
+    if dup_groups:
+        notes.append(f"🔁 {name}: phát hiện {dup_groups} nội dung bị đăng trùng tiêu đề — kiểm tra và ẩn/xoá bài trùng "
+                     "để tránh loãng view")
     if total >= ENGAGE_MIN_VIEWS:
         notes.append(f"💬 {name}: tỷ lệ tương tác {fmt(round(eng * 100 / total, 1))}% "
                      f"({'tốt' if eng / total >= 0.05 else 'thấp, nên thêm câu hỏi / CTA kêu gọi bình luận'})")

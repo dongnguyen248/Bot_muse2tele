@@ -357,28 +357,99 @@ class FoxProfilePublishingCallback:
         return profile, {}
 
     @staticmethod
-    def _load_post_json_caption(video_path: str, platform: str) -> str:
+    def _load_post_json(video_path: str) -> dict[str, Any]:
         if not video_path:
-            return ""
+            return {}
         vp = Path(video_path)
         meta_path = vp.with_suffix(".post.json")
         if not meta_path.is_file():
-            return ""
+            return {}
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            return {}
+        return meta if isinstance(meta, dict) else {}
+
+    @staticmethod
+    def _format_tags(meta: dict[str, Any]) -> str:
+        tags = meta.get("hashtags") or []
+        if isinstance(tags, str):
+            tags = re.split(r"[\s,]+", tags)
+        clean = []
+        for t in tags:
+            s = str(t).strip()
+            if not s:
+                continue
+            s = "#" + s.lstrip("#").replace(" ", "")
+            if len(s) > 1 and s not in clean:
+                clean.append(s)
+        return " ".join(clean)
+
+    @classmethod
+    def _load_post_json_title(cls, video_path: str) -> str:
+        meta = cls._load_post_json(video_path)
+        title = str(meta.get("title") or "").strip()
+        if not title:
+            titles = meta.get("titles") or []
+            if isinstance(titles, list) and titles:
+                title = str(titles[0] or "").strip()
+        return title.replace("<", "").replace(">", "")[:100]
+
+    @classmethod
+    def _load_post_json_caption(cls, video_path: str, platform: str) -> str:
+        meta = cls._load_post_json(video_path)
+        if not meta:
             return ""
-        if not isinstance(meta, dict):
-            return ""
+        tags = cls._format_tags(meta)
+        title = cls._load_post_json_title(video_path)
+        desc = str(meta.get("description") or "").strip()
+        desc_with_tags = f"{desc}\n\n{tags}".strip() if desc and tags else (desc or tags)
         if platform == "fanpage":
-            return str(meta.get("facebook") or meta.get("description") or meta.get("title") or "")
+            return str(meta.get("facebook") or desc_with_tags or title).strip()
+        if platform == "tiktok":
+            raw = str(meta.get("tiktok") or (f"{title} {tags}" if title else tags) or desc).strip()
+            # Keep single-line so tiktok_post.py uses execCommand('insertText') instead of flaky Draft.js key typing.
+            return re.sub(r"\s+", " ", raw).strip()[:2200]
+        if platform == "youtube":
+            return desc_with_tags[:5000]
         return ""
+
+    @staticmethod
+    def _find_cover_thumbs(video_path: str) -> list[str]:
+        if not video_path:
+            return []
+        vp = Path(video_path)
+        if not vp.parent.is_dir():
+            return []
+        image_ext = {".jpg", ".jpeg", ".png", ".webp"}
+        cover_re = re.compile(r"\.cover(\d+)$", re.I)
+        found: list[tuple[int, Path]] = []
+        prefix = f"{vp.stem}.cover".lower()
+        for f in vp.parent.iterdir():
+            if not f.is_file() or f.suffix.lower() not in image_ext:
+                continue
+            if not f.name.lower().startswith(prefix):
+                continue
+            m = cover_re.search(f.stem)
+            if m:
+                found.append((int(m.group(1)), f))
+        found.sort(key=lambda pair: pair[0])
+        return [str(p) for _, p in found[:3]]
+
+    def _write_caption_file(self, safe_cid: str, platform: str, text: str) -> str:
+        self.plans_dir.mkdir(parents=True, exist_ok=True)
+        dst = self.plans_dir / f"cm_{safe_cid}_{platform}.txt"
+        tmp = dst.with_suffix(".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, dst)
+        return str(dst)
 
     def __call__(self, job: dict[str, Any]) -> dict[str, Any]:
         plat = _norm_platform(job.get("platform") or "")
         profile = str(job.get("profile") or "").strip()
         video_path = str(job.get("video_path") or "").strip()
         content_id = str(job.get("content_id") or "job").strip()
+        safe_cid = re.sub(r"[^A-Za-z0-9_.-]+", "_", content_id).strip("_") or "job"
         auth_profile, pm = self._load_profile_map(profile)
         kwargs: dict[str, Any] = {}
 
@@ -389,7 +460,6 @@ class FoxProfilePublishingCallback:
             if not video_path:
                 return {"ok": False, "status": "failed", "error": "missing_video_path"}
             page_name = str(fanpages[0]["name"])
-            safe_cid = re.sub(r"[^A-Za-z0-9_.-]+", "_", content_id).strip("_") or "job"
             caption = str(job.get("caption") or "").strip() or self._load_post_json_caption(video_path, "fanpage")
             plan = build_fanpage_plan(page=page_name, video_file=video_path, video_caption=caption)
             plan_path = write_fanpage_plan(plan, self.plans_dir / f"cm_{safe_cid}_fanpage.json")
@@ -400,11 +470,24 @@ class FoxProfilePublishingCallback:
             if not acct:
                 return {"ok": False, "status": "failed", "error": f"missing_tiktok_mapping_for_{profile}"}
             kwargs["expect_account"] = acct
+            raw_caption = str(job.get("caption") or "").strip() or self._load_post_json_caption(video_path, "tiktok")
+            if raw_caption:
+                single_line = re.sub(r"\s+", " ", raw_caption).strip()[:2200]
+                kwargs["caption_file"] = self._write_caption_file(safe_cid, "tiktok", single_line)
         elif plat == "youtube":
             chan = str(pm.get("youtube") or "").strip()
             if not chan:
                 return {"ok": False, "status": "failed", "error": f"missing_youtube_mapping_for_{profile}"}
             kwargs["expect_channel"] = chan
+            title = str(job.get("title") or "").strip() or self._load_post_json_title(video_path)
+            if title:
+                kwargs["title"] = title
+            caption = str(job.get("caption") or "").strip() or self._load_post_json_caption(video_path, "youtube")
+            if caption:
+                kwargs["caption_file"] = self._write_caption_file(safe_cid, "youtube", caption)
+            thumbs = self._find_cover_thumbs(video_path)
+            if thumbs:
+                kwargs["thumbs"] = thumbs
         else:
             return {"ok": False, "status": "failed", "error": f"unsupported_platform_{plat}"}
 

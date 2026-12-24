@@ -417,11 +417,26 @@ class StageDOrchestratorLoop:
         if not target_dir.is_dir():
             return None
         cur_ts = (now.timestamp() if now is not None else datetime.now().timestamp())
+        already_used: set[str] = set()
+        with self.manager.publisher._immediate_tx() as conn:
+            has_pub = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='publishing_jobs'"
+            ).fetchone()
+            if has_pub:
+                for prow in conn.execute(
+                    "SELECT video_path FROM publishing_jobs WHERE status IN ('publishing','published','uncertain') AND video_path != ''"
+                ).fetchall():
+                    vp = str(prow["video_path"] or "").strip()
+                    if vp:
+                        already_used.add(Path(vp).name.lower())
+                        already_used.add(vp.lower())
         candidates: list[Path] = []
         for mp4 in target_dir.iterdir():
             if not mp4.is_file() or mp4.suffix.lower() not in ALLOWED_VIDEO_EXTS:
                 continue
             if is_draft_media(mp4.name):
+                continue
+            if mp4.name.lower() in already_used or str(mp4).lower() in already_used:
                 continue
             st = mp4.stat()
             if st.st_size < 1_000_000:
