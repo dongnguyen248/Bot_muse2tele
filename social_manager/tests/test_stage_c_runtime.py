@@ -231,27 +231,36 @@ def test_sc_m2_profile_resolution_and_dashboard_lookup(tmp_path: Path):
     # Invalid explicit profile falls back safely
     assert resolve(cfg={"default_profile": "NoSuch"}, post_map_path=pm, mapped_chats_fn=lambda: []) == "Alpha"
 
-    # End-to-end /dashboard & /strategy_today use resolved profile
-    um = UnifiedChannelManager(
-        db_path=tmp_path / "sc_m2.db",
-        social_data_dir=tmp_path,
-        strategy_config={"enabled": True, "daily_window_hours": [0, 24], "rotation_start_date": "2026-12-23", "rotation": ["life_philosophy", "fitness"], "categories": {}},
-    )
-    um.strategy.enqueue_rotating_daily_job("Zeta", now=datetime(2026, 12, 23, 10, 0, tzinfo=timezone.utc))
-    bot, _regs, handlers, replies, types_mod = _make_fake_bot()
-    register_channel_manager_handlers(
-        bot,
-        orch=um.social,
-        strategy=um.strategy,
-        analytics=um.analytics,
-        is_admin_fn=lambda u: u.id == 1,
-        types_mod=types_mod,
-        profile_name="Zeta",
-        source_manager=um.sources,
-        publishing_manager=um.publisher,
-        register_source_primary=False,
-    )
-    handlers["dashboard"](SimpleNamespace(text="/dashboard", from_user=SimpleNamespace(id=1)))
-    assert "life_philosophy" in replies[-1]
-    handlers["strategy_today"](SimpleNamespace(text="/strategy_today", from_user=SimpleNamespace(id=1)))
-    assert "life_philosophy" in replies[-1]
+    # End-to-end /dashboard & /strategy_today use resolved profile with a deterministic clock
+    from social_manager import content_strategy as cs
+
+    fixed_now = datetime(2026, 12, 23, 10, 0, tzinfo=timezone.utc)
+    orig_now_vn = cs.now_vn
+    cs_patch = orig_now_vn
+    try:
+        cs.now_vn = lambda now=None: orig_now_vn(fixed_now if now is None else now)
+        um = UnifiedChannelManager(
+            db_path=tmp_path / "sc_m2.db",
+            social_data_dir=tmp_path,
+            strategy_config={"enabled": True, "daily_window_hours": [0, 24], "rotation_start_date": "2026-12-23", "rotation": ["life_philosophy", "fitness"], "categories": {}},
+        )
+        um.strategy.enqueue_rotating_daily_job("Zeta", now=fixed_now)
+        bot, _regs, handlers, replies, types_mod = _make_fake_bot()
+        register_channel_manager_handlers(
+            bot,
+            orch=um.social,
+            strategy=um.strategy,
+            analytics=um.analytics,
+            is_admin_fn=lambda u: u.id == 1,
+            types_mod=types_mod,
+            profile_name="Zeta",
+            source_manager=um.sources,
+            publishing_manager=um.publisher,
+            register_source_primary=False,
+        )
+        handlers["dashboard"](SimpleNamespace(text="/dashboard", from_user=SimpleNamespace(id=1)))
+        assert "life_philosophy" in replies[-1]
+        handlers["strategy_today"](SimpleNamespace(text="/strategy_today", from_user=SimpleNamespace(id=1)))
+        assert "life_philosophy" in replies[-1]
+    finally:
+        cs.now_vn = cs_patch

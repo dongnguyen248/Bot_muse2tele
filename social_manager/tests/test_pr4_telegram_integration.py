@@ -74,12 +74,18 @@ def test_feature_flags_independent_and_disabled_by_default(tmp_path: Path):
     assert loaded["daily_report_scheduler_enabled"] is False
 
 
-def test_zero_duplicate_handlers_and_admin_guard(tmp_path: Path):
+def test_zero_duplicate_handlers_and_admin_guard(tmp_path: Path, monkeypatch):
+    from social_manager import content_strategy as cs
+
+    fixed_now = datetime(2026, 12, 23, 10, 0, tzinfo=timezone.utc)
+    orig_now_vn = cs.now_vn
+    monkeypatch.setattr(cs, "now_vn", lambda now=None: orig_now_vn(fixed_now if now is None else now))
+
     db = tmp_path / "cm.db"
     orch = SocialOrchestrator(db_path=db, social_data_dir=tmp_path)
     strat = ContentStrategyScheduler(db_path=db, config={"enabled": True, "daily_window_hours": [0, 24], "rotation_start_date": "2026-12-23", "rotation": ["life_philosophy", "fitness"], "categories": {}})
     analytics = AnalyticsService(db_path=db, social_data_dir=tmp_path)
-    job = strat.enqueue_rotating_daily_job("Lieu Nhu Yen", now=datetime(2026, 12, 23, 10, 0, tzinfo=timezone.utc))
+    job = strat.enqueue_rotating_daily_job("Lieu Nhu Yen", now=fixed_now)
     assert job is not None
     # Simulate an uncertain job
     strat.dispatch_next(lambda _j: (_ for _ in ()).throw(RuntimeError("timeout")))
