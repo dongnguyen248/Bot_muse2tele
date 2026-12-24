@@ -32,6 +32,81 @@ logger = logging.getLogger(__name__)
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "social_manager.db"
 DEFAULT_CHECK_INTERVAL_SECONDS = 1800.0  # 30 minutes conservative default
+DEFAULT_REASSESS_INTERVAL_SECONDS = 86400.0  # 24 hours (Stage D.21)
+
+_READONLY_QUOTA_DOM_JS = r"""() => {
+  const txt = (document.body && document.body.innerText) ? document.body.innerText : '';
+  const lines = txt.split(/\n+/).map(s => s.trim()).filter(Boolean);
+  const exhausted = lines.find(l => /weekly video generation limit|upgrade now to create more videos/i.test(l)) || '';
+  const positive = lines.find(l => /(\d+)\s*(videos?|generations?)\s*(remaining|left)|remaining\s*[:=]?\s*[1-9]\d*/i.test(l)) || '';
+  const reset = lines.find(l => /(reset|resets|renew|renews)\b/i.test(l)) || '';
+  const loginBtn = !!document.querySelector('a[href*="login"], a[href*="signin"], input[type="password"]');
+  const loggedOutText = /log\s*in\s*to\s*continue|sign\s*in\s*to\s*continue|session\s*expired/i.test(txt);
+  return {
+    url: location.href,
+    logged_in: !(loginBtn || loggedOutText),
+    exhausted_banner: exhausted,
+    positive_quota_evidence: positive,
+    reset_text: reset,
+    banner_checked: /muse/i.test(location.href),
+  };
+}"""
+
+
+def inspect_running_profile_quota(
+    profile: str,
+    *,
+    browser_factory: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Strictly read-only quota snapshot for an ALREADY-RUNNING FoxProfile browser.
+    - NEVER launches a stopped browser (returns logged_in=False -> SESSION_ERROR).
+    - NEVER clicks buttons, submits forms, navigates, or consumes Muse quota.
+    """
+    inspected_at = _now_iso()
+    if browser_factory is None:
+        from foxprofile.foxprofile_client import FoxProfileBrowser
+        fb = FoxProfileBrowser(profile)
+    else:
+        fb = browser_factory(profile)
+
+    try:
+        if not fb.is_running():
+            return {
+                "profile": profile,
+                "browser_running": False,
+                "logged_in": False,
+                "url": "",
+                "exhausted_banner": "",
+                "positive_quota_evidence": "",
+                "reset_text": "",
+                "banner_checked": False,
+                "inspected_at": inspected_at,
+            }
+        tabs = fb.tabs()
+        target_tab = None
+        for idx, t in enumerate(tabs if isinstance(tabs, list) else []):
+            u = str(t.get("url") if isinstance(t, dict) else t)
+            if "muse" in u.lower():
+                target_tab = idx
+                break
+        fb.tab = target_tab
+        info = fb.evaluate(_READONLY_QUOTA_DOM_JS)
+        if not isinstance(info, dict):
+            return {"profile": profile, "browser_running": True, "error": "invalid_dom_response", "inspected_at": inspected_at}
+        return {
+            **info,
+            "profile": profile,
+            "browser_running": True,
+            "inspected_at": inspected_at,
+        }
+    except BaseException as exc:
+        return {
+            "profile": profile,
+            "browser_running": False,
+            "error": f"{type(exc).__name__}: {exc}"[:300],
+            "inspected_at": inspected_at,
+        }
 
 QUOTA_STATUSES = (
     "UNKNOWN",
@@ -419,3 +494,53 @@ class MuseQuotaRecoveryMonitor:
                 return {"selected": prof, "reason": status, "checked": checked, "preferred": ordered[0]}
 
         return {"selected": None, "reason": "all_profiles_unavailable", "checked": checked, "preferred": ordered[0]}
+
+    def reassess_profiles(
+        self,
+        profiles: list[str],
+        snapshot_for_profile: Callable[[str], dict[str, Any] | None],
+        *,
+        min_interval_seconds: float = DEFAULT_REASSESS_INTERVAL_SECONDS,
+        now: datetime | None = None,
+        force: bool = False,
+    ) -> list[dict[str, Any]]:
+        """
+        Scheduled, idempotent, read-only reassessment across independent accounts (Stage D.21).
+        - Default interval: 24h (`Asia/Ho_Chi_Minh`).
+        - Skips accounts checked more recently than `min_interval_seconds` unless `force=True`.
+        - Reuses `check_once()` for concurrency protection, DB persistence, and dedup notifications.
+        - Never launches browsers, generates videos, dispatches jobs, or publishes content.
+        """
+        cur = now.astimezone(VN_TZ) if (now and now.tzinfo) else (now.replace(tzinfo=VN_TZ) if now else datetime.now(VN_TZ))
+        results: list[dict[str, Any]] = []
+        for raw_prof in profiles:
+            prof = str(raw_prof or "").strip()
+            if not prof:
+                continue
+            prev = self.get_state(prof)
+            if not force and prev and prev.get("last_checked_at"):
+                try:
+                    last_dt = datetime.fromisoformat(str(prev["last_checked_at"]))
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=VN_TZ)
+                    elapsed = (cur - last_dt).total_seconds()
+                    if elapsed < float(min_interval_seconds):
+                        results.append(
+                            {
+                                "profile": prof,
+                                "old_status": str(prev.get("status") or "UNKNOWN"),
+                                "status": str(prev.get("status") or "UNKNOWN"),
+                                "skipped": True,
+                                "reason": "not_due",
+                                "elapsed_seconds": round(elapsed, 1),
+                                "last_checked_at": str(prev.get("last_checked_at")),
+                                "notified": False,
+                            }
+                        )
+                        continue
+                except ValueError:
+                    pass
+            res = self.check_once(prof, lambda p=prof: snapshot_for_profile(p))
+            res["skipped"] = res.get("status") == "skipped_concurrent"
+            results.append(res)
+        return results
