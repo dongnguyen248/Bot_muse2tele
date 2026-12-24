@@ -276,12 +276,12 @@ def build_category_prompt(
         body = (
             f"Theme: {theme}\n"
             f"Pacing & narration: ~{word_low}-{word_high} spoken words planned naturally for {dur}s (do NOT stretch shorter clips).\n"
-            "Tone: calm, reflective, grounded, authentic storytelling (no generic motivational slogans, no toxic positivity, no preachy clichés).\n"
+            "Tone: calm, reflective, grounded, authentic storytelling (no generic motivational slogans, no generic motivational quotations, no toxic positivity, no preachy or repetitive clichés).\n"
             "Structure (3 complete scenes + closing beat):\n"
-            f"- 0-{t_hook}s hook: a quiet, relatable observation or honest question.\n"
+            f"- 0-{t_hook}s hook: relatable real-life situation introducing a meaningful question or quiet conflict.\n"
             f"- {t_hook}-{t_s1}s scene 1: everyday moment setting the mood and tension.\n"
-            f"- {t_s1}-{t_s2}s scene 2: concrete action or metaphor illustrating the insight.\n"
-            f"- {t_s2}-{dur}s closing: thoughtful takeaway line with space to reflect.\n"
+            f"- {t_s1}-{t_s2}s scene 2: one concrete action or metaphor illustrating the single clear lesson.\n"
+            f"- {t_s2}-{dur}s closing: one thoughtful takeaway line followed by a natural discussion question (no artificial engagement bait).\n"
             "Visuals: calm natural lighting, unhurried pacing, clean readable subtitles synced to speech, soft ambient audio transitions."
         )
     else:
@@ -289,12 +289,13 @@ def build_category_prompt(
             f"Theme: {theme}\n"
             f"Pacing & narration: ~{word_low}-{word_high} spoken words planned naturally for {dur}s (do NOT stretch shorter clips).\n"
             "Tone: encouraging, practical, beginner-friendly, evidence-aware fitness coach.\n"
+            "Focus: low-impact, no-equipment, practical home workouts with specific tangible benefits (not generic exercise labels).\n"
             "Safety: NO spot-reduction myths, NO guaranteed rapid weight-loss claims, NO medical advice or unsafe challenges.\n"
             "Structure (3 complete scenes + closing beat):\n"
-            f"- 0-{t_hook}s hook: clear movement preview and practical benefit.\n"
-            f"- {t_hook}-{t_s1}s scene 1: setup posture and slow first reps with form cues.\n"
-            f"- {t_s1}-{t_s2}s scene 2: breathing reminder and easy regression option.\n"
-            f"- {t_s2}-{dur}s closing: brief recap encouraging sustainable daily consistency.\n"
+            f"- 0-{t_hook}s hook: visual movement preview and specific benefit in the first 1-3 seconds.\n"
+            f"- {t_hook}-{t_s1}s scene 1: setup posture and slow first reps with clear form cues.\n"
+            f"- {t_s1}-{t_s2}s scene 2: breathing reminder and easy beginner regression option.\n"
+            f"- {t_s2}-{dur}s closing: one main recap line encouraging sustainable daily consistency with a natural question.\n"
             "Visuals: bright home setting, clear full-body framing, upbeat clean audio transitions, readable subtitles synced to speech."
         )
     parts = [header]
@@ -303,7 +304,10 @@ def build_category_prompt(
     parts.append(body)
     parts.append(
         f'Output: submit VIDEO: <file.mp4> - <link> and POSTKIT with "topic": "{topic_label}". '
-        "End each caption (tiktok, facebook, description) with 1 natural, conversational closing question or soft CTA inviting viewers to comment."
+        "Tailor each platform separately (do NOT reuse one identical caption everywhere): "
+        'natural searchable YouTube "title" (never a filename slug); concise "tiktok" caption with tight relevant hashtags; '
+        'conversational "facebook" caption highlighting relatable benefit; YouTube "description" with clear value + hashtags. '
+        "End each caption with 1 natural, conversational closing question or soft CTA inviting genuine discussion (no engagement bait)."
     )
     return "\n\n".join(parts)
 

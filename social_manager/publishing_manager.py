@@ -20,6 +20,7 @@ Safety guarantees:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -85,6 +86,7 @@ CREATE TABLE IF NOT EXISTS publishing_jobs (
     platform TEXT NOT NULL,
     profile TEXT NOT NULL DEFAULT '',
     video_path TEXT NOT NULL DEFAULT '',
+    media_sha256 TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',
     attempt_count INTEGER NOT NULL DEFAULT 0,
     published_url TEXT NOT NULL DEFAULT '',
@@ -96,6 +98,7 @@ CREATE TABLE IF NOT EXISTS publishing_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_pub_jobs_content ON publishing_jobs(content_id);
 CREATE INDEX IF NOT EXISTS idx_pub_jobs_status ON publishing_jobs(status, platform);
+CREATE INDEX IF NOT EXISTS idx_pub_jobs_media_scope ON publishing_jobs(profile, platform, media_sha256, status);
 
 CREATE TABLE IF NOT EXISTS publishing_reconciliation_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -116,6 +119,24 @@ RECONCILE_ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     "publishing": frozenset({"uncertain"}),
     "uncertain": frozenset({"published", "failed", "pending"}),
 }
+
+
+def compute_media_sha256(video_path: str | Path) -> str:
+    """Returns lowercase hex SHA256 for an existing regular file, else '' (preserves fake paths in tests)."""
+    raw = str(video_path or "").strip()
+    if not raw:
+        return ""
+    p = Path(raw)
+    try:
+        if not p.is_file():
+            return ""
+        h = hashlib.sha256()
+        with p.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return ""
 
 
 def _now_iso() -> str:
@@ -532,23 +553,261 @@ class PublishingManager:
 
     def _init_db(self) -> None:
         with self._immediate_tx() as conn:
+            # Create base tables first (idx_pub_jobs_media_scope depends on media_sha256 column on legacy DBs).
             for stmt in [s.strip() for s in PUBLISHING_SCHEMA_SQL.split(";") if s.strip()]:
+                if "idx_pub_jobs_media_scope" in stmt:
+                    continue
                 conn.execute(stmt)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(publishing_jobs)").fetchall()}
+            if "media_sha256" not in cols:
+                conn.execute("ALTER TABLE publishing_jobs ADD COLUMN media_sha256 TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_pub_jobs_media_scope "
+                "ON publishing_jobs(profile, platform, media_sha256, status)"
+            )
+        self.backfill_media_sha256()
 
-    def ensure_job(self, content_id: str, platform: str, *, profile: str = "", video_path: str = "") -> tuple[dict[str, Any], bool]:
+    def backfill_media_sha256(self) -> dict[str, Any]:
+        """
+        Idempotent, backward-compatible backfill for legacy publishing_jobs rows missing media_sha256.
+        - Never alters job status, attempts, URLs, timestamps, or unrelated rows.
+        - Never invents hashes for missing files; reports them under `unresolved`.
+        - Never triggers publishing or retries.
+        """
+        with self._immediate_tx() as conn:
+            total = int(conn.execute("SELECT COUNT(*) FROM publishing_jobs").fetchone()[0])
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """SELECT publishing_job_id, content_id, platform, profile, video_path, status
+                       FROM publishing_jobs
+                       WHERE media_sha256 IS NULL OR media_sha256 = ''"""
+                ).fetchall()
+            ]
+        if not rows:
+            return {
+                "scanned": 0,
+                "backfilled": 0,
+                "unresolved_count": 0,
+                "unresolved": [],
+                "skipped_already_hashed": total,
+            }
+
+        cache: dict[str, str] = {}
+        updates: list[tuple[str, str]] = []
+        unresolved: list[dict[str, str]] = []
+        for r in rows:
+            vp = str(r.get("video_path") or "").strip()
+            if not vp:
+                unresolved.append(
+                    {
+                        "publishing_job_id": str(r["publishing_job_id"]),
+                        "content_id": str(r["content_id"]),
+                        "platform": str(r["platform"]),
+                        "profile": str(r["profile"]),
+                        "status": str(r["status"]),
+                        "video_path": "",
+                        "reason": "empty_video_path",
+                    }
+                )
+                continue
+            if vp not in cache:
+                cache[vp] = compute_media_sha256(vp)
+            digest = cache[vp]
+            if digest:
+                updates.append((digest, str(r["publishing_job_id"])))
+            else:
+                unresolved.append(
+                    {
+                        "publishing_job_id": str(r["publishing_job_id"]),
+                        "content_id": str(r["content_id"]),
+                        "platform": str(r["platform"]),
+                        "profile": str(r["profile"]),
+                        "status": str(r["status"]),
+                        "video_path": vp,
+                        "reason": "file_missing_or_unreadable",
+                    }
+                )
+
+        backfilled = 0
+        if updates:
+            with self._immediate_tx() as conn:
+                for digest, job_id in updates:
+                    cur = conn.execute(
+                        """UPDATE publishing_jobs
+                           SET media_sha256 = ?
+                           WHERE publishing_job_id = ?
+                             AND (media_sha256 IS NULL OR media_sha256 = '')""",
+                        (digest, job_id),
+                    )
+                    backfilled += cur.rowcount
+
+        return {
+            "scanned": len(rows),
+            "backfilled": backfilled,
+            "unresolved_count": len(unresolved),
+            "unresolved": unresolved,
+            "skipped_already_hashed": max(0, total - len(rows)),
+        }
+
+    def seed_historical_autopost_events(
+        self,
+        events_path: Path | str,
+        queue_root: Path | str,
+        *,
+        allowlist: set[tuple[str, str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Explicit, one-time, idempotent seed importing verified legacy `auto_post_events.jsonl`
+        records (`result == 'done'`) into `publishing_jobs` with `status='published'`.
+
+        Safety guarantees:
+        - NEVER runs automatically in `_init_db()` (must be invoked explicitly).
+        - NEVER modifies `events_path` or any media file.
+        - NEVER invokes `executor_fn` or any external platform API.
+        - NEVER fabricates URLs or timestamps (uses only values present in the event).
+        - Skips zero-byte files, missing files, and unsupported platforms.
+        - Running repeatedly inserts 0 additional records.
+        """
+        ev_file = Path(events_path)
+        qroot = Path(queue_root)
+        if not ev_file.is_file():
+            raise FileNotFoundError(f"auto_post_events file not found: {ev_file}")
+
+        norm_allow: set[tuple[str, str, str]] | None = None
+        if allowlist is not None:
+            norm_allow = {
+                (p.strip().lower(), _norm_platform(plat), fname.strip().lower())
+                for p, plat, fname in allowlist
+            }
+
+        latest_by_pair: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for ln in ev_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+                continue
+            try:
+                rec = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict) or rec.get("result") != "done":
+                continue
+            prof = str(rec.get("profile") or "").strip()
+            raw_plat = str(rec.get("platform") or rec.get("target") or "").strip()
+            fname = str(rec.get("file") or "").strip()
+            if not prof or not raw_plat or not fname:
+                continue
+            key = (prof.lower(), _norm_platform(raw_plat), fname.lower())
+            if norm_allow is not None and key not in norm_allow:
+                continue
+            latest_by_pair[key] = rec
+
+        imported: list[dict[str, str]] = []
+        skipped: list[dict[str, str]] = []
+        sha_cache: dict[str, str] = {}
+
+        with self._immediate_tx() as conn:
+            for (prof_l, norm_plat, fname_l), rec in sorted(latest_by_pair.items()):
+                prof = str(rec.get("profile") or "").strip()
+                fname = str(rec.get("file") or "").strip()
+                if norm_plat not in SUPPORTED_PLATFORMS:
+                    skipped.append(
+                        {"profile": prof, "platform": norm_plat, "file": fname, "reason": "unsupported_platform"}
+                    )
+                    continue
+                media_path = qroot / prof / fname
+                if not media_path.is_file():
+                    skipped.append(
+                        {"profile": prof, "platform": norm_plat, "file": fname, "reason": "file_not_in_active_queue"}
+                    )
+                    continue
+                if media_path.stat().st_size == 0:
+                    skipped.append(
+                        {"profile": prof, "platform": norm_plat, "file": fname, "reason": "zero_byte_file"}
+                    )
+                    continue
+                mp_str = str(media_path)
+                if mp_str not in sha_cache:
+                    sha_cache[mp_str] = compute_media_sha256(mp_str)
+                digest = sha_cache[mp_str]
+                if not digest:
+                    skipped.append(
+                        {"profile": prof, "platform": norm_plat, "file": fname, "reason": "hash_failed"}
+                    )
+                    continue
+
+                stem = Path(fname).stem
+                content_id = f"legacy_autopost:{stem}"
+                job_id = f"pub:{content_id}:{norm_plat}"
+                dup = conn.execute(
+                    """SELECT publishing_job_id FROM publishing_jobs
+                       WHERE publishing_job_id = ?
+                          OR (LOWER(TRIM(profile)) = ? AND LOWER(TRIM(platform)) = ? AND media_sha256 = ? AND status IN ('publishing','published','uncertain'))
+                       LIMIT 1""",
+                    (job_id, prof_l, norm_plat, digest),
+                ).fetchone()
+                if dup is not None:
+                    skipped.append(
+                        {
+                            "profile": prof,
+                            "platform": norm_plat,
+                            "file": fname,
+                            "reason": f"already_exists:{dup['publishing_job_id']}",
+                        }
+                    )
+                    continue
+
+                ev_at = str(rec.get("at") or "").strip()
+                detail = str(rec.get("detail") or "").strip()
+                pub_url = detail if detail.startswith(("http://", "https://")) else ""
+                conn.execute(
+                    """INSERT INTO publishing_jobs(
+                           publishing_job_id, content_id, platform, profile, video_path, media_sha256,
+                           status, attempt_count, published_url, error_message, created_at, updated_at, published_at
+                       ) VALUES(?, ?, ?, ?, ?, ?, 'published', 1, ?, '', ?, ?, ?)""",
+                    (job_id, content_id, norm_plat, prof, mp_str, digest, pub_url, ev_at, ev_at, ev_at),
+                )
+                imported.append(
+                    {
+                        "publishing_job_id": job_id,
+                        "profile": prof,
+                        "platform": norm_plat,
+                        "file": fname,
+                        "media_sha256": digest,
+                        "published_at": ev_at,
+                        "published_url": pub_url,
+                    }
+                )
+
+        return {
+            "imported_count": len(imported),
+            "skipped_count": len(skipped),
+            "imported": imported,
+            "skipped": skipped,
+        }
+
+    def ensure_job(
+        self,
+        content_id: str,
+        platform: str,
+        *,
+        profile: str = "",
+        video_path: str = "",
+        media_sha256: str = "",
+    ) -> tuple[dict[str, Any], bool]:
         """Creates at most one publishing job per `(content_id, platform)`."""
         plat = _norm_platform(platform)
         if plat not in SUPPORTED_PLATFORMS:
             raise ValueError(f"Unsupported platform '{platform}'. Expected one of {SUPPORTED_PLATFORMS}")
         job_id = f"pub:{content_id}:{plat}"
         ts = _now_iso()
+        digest = (media_sha256 or compute_media_sha256(video_path)).strip().lower()
         with self._immediate_tx() as conn:
             cur = conn.execute(
                 """INSERT OR IGNORE INTO publishing_jobs(
-                       publishing_job_id, content_id, platform, profile, video_path,
+                       publishing_job_id, content_id, platform, profile, video_path, media_sha256,
                        status, attempt_count, published_url, error_message, created_at, updated_at, published_at
-                   ) VALUES(?, ?, ?, ?, ?, 'pending', 0, '', '', ?, ?, '')""",
-                (job_id, content_id, plat, profile, video_path, ts, ts),
+                   ) VALUES(?, ?, ?, ?, ?, ?, 'pending', 0, '', '', ?, ?, '')""",
+                (job_id, content_id, plat, profile, video_path, digest, ts, ts),
             )
             row = conn.execute("SELECT * FROM publishing_jobs WHERE publishing_job_id=?", (job_id,)).fetchone()
         return dict(row), cur.rowcount == 1
@@ -581,14 +840,47 @@ class PublishingManager:
         - Never executes jobs already in `publishing`, `published`, `uncertain`, or `cancelled`.
         - Exceptions during external execution become `uncertain` (NEVER blindly retried).
         """
-        job, _ = self.ensure_job(content_id, platform, profile=profile, video_path=video_path)
+        digest = compute_media_sha256(video_path)
+        job, _ = self.ensure_job(content_id, platform, profile=profile, video_path=video_path, media_sha256=digest)
         job_id = job["publishing_job_id"]
+        eff_profile = str(profile or job.get("profile") or "")
+        eff_plat = _norm_platform(platform)
+        eff_digest = (digest or str(job.get("media_sha256") or "") or compute_media_sha256(job.get("video_path") or "")).strip().lower()
         with self._immediate_tx() as conn:
+            if eff_digest:
+                dup = conn.execute(
+                    """SELECT publishing_job_id, content_id, status, published_url
+                       FROM publishing_jobs
+                       WHERE LOWER(TRIM(profile))=LOWER(TRIM(?))
+                         AND LOWER(TRIM(platform))=LOWER(TRIM(?))
+                         AND media_sha256=?
+                         AND status IN ('publishing', 'published', 'uncertain')
+                         AND publishing_job_id != ?
+                       LIMIT 1""",
+                    (eff_profile, eff_plat, eff_digest, job_id),
+                ).fetchone()
+                if dup is not None:
+                    reason = f"duplicate_media_sha256:{eff_digest[:12]}:{dup['publishing_job_id']}"
+                    conn.execute(
+                        """UPDATE publishing_jobs
+                           SET status='cancelled', media_sha256=?, error_message=?, updated_at=?
+                           WHERE publishing_job_id=? AND status='pending'""",
+                        (eff_digest, reason, _now_iso(), job_id),
+                    )
+                    row = conn.execute("SELECT * FROM publishing_jobs WHERE publishing_job_id=?", (job_id,)).fetchone()
+                    return {
+                        **dict(row),
+                        "ok": False,
+                        "skipped": True,
+                        "duplicate_of": str(dup["publishing_job_id"]),
+                    }
             cur = conn.execute(
                 """UPDATE publishing_jobs
-                   SET status='publishing', attempt_count=attempt_count+1, updated_at=?
+                   SET status='publishing', attempt_count=attempt_count+1,
+                       media_sha256=CASE WHEN ?!='' THEN ? ELSE media_sha256 END,
+                       updated_at=?
                    WHERE publishing_job_id=? AND status='pending'""",
-                (_now_iso(), job_id),
+                (eff_digest, eff_digest, _now_iso(), job_id),
             )
             if cur.rowcount != 1:
                 row = conn.execute("SELECT * FROM publishing_jobs WHERE publishing_job_id=?", (job_id,)).fetchone()

@@ -150,19 +150,34 @@ def platform_block(pl, old, now, notes):
         lines.append("<i>Chưa có bài nào.</i>")
         return "\n".join(lines), f"{SHORT[pl['platform']]} 👥{fmt(pl.get('followers'))} · 0 bài", None
 
-    views = [p.get("views") or 0 for p in posts]
+    # Deduplicate unique content so duplicate uploads never inflate unique-video averages.
+    unique_posts, seen_norm = [], set()
+    dup_uploads = 0
+    for p in posts:
+        norm_t = " ".join((p.get("title") or "").lower().split())
+        if len(norm_t) >= 15 and norm_t in seen_norm:
+            dup_uploads += 1
+            continue
+        if len(norm_t) >= 15:
+            seen_norm.add(norm_t)
+        unique_posts.append(p)
+    unique_views = [p.get("views") for p in unique_posts if p.get("views") is not None]
+    avg_unique = round(sum(unique_views) / len(unique_views), 1) if unique_views else None
+
+    views = [p.get("views") for p in posts if p.get("views") is not None]
     total = sum(views)
     gained = sum(max(0, (p.get("views") or 0) - (old_posts[p["id"]].get("views") or 0))
-                 for p in posts if p.get("id") in old_posts)
+                 for p in posts if p.get("id") in old_posts and p.get("views") is not None and old_posts[p["id"]].get("views") is not None)
     new_posts = [p for p in posts if old and p.get("id") not in old_posts]
-    gained += sum(p.get("views") or 0 for p in new_posts)
+    gained += sum(p.get("views") or 0 for p in new_posts if p.get("views") is not None)
     eng = sum(engagement(p) for p in posts)
-    stat = f"{len(posts)} bài gần nhất: 👁 {fmt(total)}"
+    header_cnt = f"{len(unique_posts)} bài duy nhất" + (f" (+{dup_uploads} trùng)" if dup_uploads else "")
+    stat = f"{header_cnt}: 👁 {fmt(total) if views else '–'}"
     if old:
         stat += f" (+{fmt(gained)} từ lần trước)"
-    stat += f" · TB {fmt(round(total / len(posts), 1))}/bài · 💬 {fmt(sum(p.get('comments') or 0 for p in posts))}"
+    stat += f" · TB {fmt(avg_unique)}/bài · 💬 {fmt(sum(p['comments'] for p in posts if p.get('comments') is not None)) if any(p.get('comments') is not None for p in posts) else '–'}"
     if any(p.get("likes") is not None for p in posts):
-        stat += f" · ❤️ {fmt(sum(p.get('likes') or 0 for p in posts))}"
+        stat += f" · ❤️ {fmt(sum(p['likes'] for p in posts if p.get('likes') is not None))}"
     lines.append(stat)
     for i, p in enumerate(posts, 1):
         d = ""
@@ -220,9 +235,9 @@ def platform_block(pl, old, now, notes):
             notes.append(f"{'🎉' if df > 0 else '📉'} {name}: {'+' if df > 0 else '−'}{abs(df)} người theo dõi từ lần trước")
     if new_posts:
         notes.append(f"🆕 {name}: {len(new_posts)} bài mới từ lần trước")
-    summary = f"{SHORT[pl['platform']]} 👥{fmt(pl.get('followers'))} 👁{fmt(total)}" + (f"(+{fmt(gained)})" if old else "")
-    return "\n".join(lines), summary, {"platform": name, "avg": total / len(posts), "gained": gained,
-                                       "posts": len(posts), "best": best}
+    summary = f"{SHORT[pl['platform']]} 👥{fmt(pl.get('followers'))} 👁{fmt(total) if views else '–'}" + (f"(+{fmt(gained)})" if old else "")
+    return "\n".join(lines), summary, {"platform": name, "avg": avg_unique or 0, "gained": gained,
+                                       "posts": len(unique_posts), "duplicates": dup_uploads, "best": best}
 
 
 def profile_report(snap, prev=None):
