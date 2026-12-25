@@ -68,23 +68,67 @@ def audit_policy_decision(
     return event
 
 
+_CANONICAL_TOPIC_GROUPS: dict[str, str] = {
+    "fitness": "fitness",
+    "daily-home-fit": "fitness",
+    "life-philosophy": "life_philosophy",
+}
+
+
 def resolve_topic_from_kit(media_path: str | Path | None) -> str:
-    """Reads `topic` from adjacent `<stem>.kit.json` (read-only) if present."""
+    """
+    Reads and validates `topic`/`category` from adjacent `<stem>.post.json` and/or
+    `<stem>.kit.json` (read-only).
+
+    Fail-closed rules:
+    - Neither file exists -> "" (missing_topic).
+    - Any existing metadata file has malformed JSON -> "".
+    - Topic absent or not in allowed canonical groups (`fitness`, `life_philosophy`) -> "".
+    - Both files exist with conflicting canonical groups -> "".
+    - NEVER infers topic from profile name, worker ID, or filename.
+    """
     if not media_path:
         return ""
     p = Path(media_path)
-    candidates = [p.with_suffix(".kit.json"), p.parent / f"{p.stem}.kit.json"]
+    # Deterministic precedence order: check .post.json first, then .kit.json,
+    # deduplicating identical resolved paths.
+    candidates: list[Path] = []
+    for kp in (
+        p.with_suffix(".post.json"),
+        p.parent / f"{p.stem}.post.json",
+        p.with_suffix(".kit.json"),
+        p.parent / f"{p.stem}.kit.json",
+    ):
+        if kp.is_file() and kp not in candidates:
+            candidates.append(kp)
+    if not candidates:
+        return ""
+
+    resolved_topics: list[tuple[str, str]] = []  # (canonical_group, normalized_topic)
     for kp in candidates:
-        if kp.is_file():
-            try:
-                raw = json.loads(kp.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    t = str(raw.get("topic") or raw.get("category") or "").strip()
-                    if t:
-                        return t
-            except (OSError, ValueError):
-                continue
-    return ""
+        try:
+            raw = json.loads(kp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
+        if not isinstance(raw, dict):
+            return ""
+        t_raw = str(raw.get("topic") or raw.get("category") or "").strip()
+        if not t_raw:
+            return ""
+        norm = normalize_topic(t_raw)
+        canon = _CANONICAL_TOPIC_GROUPS.get(norm)
+        if not canon:
+            return ""
+        resolved_topics.append((canon, norm))
+
+    if not resolved_topics:
+        return ""
+    groups = {g for g, _ in resolved_topics}
+    if len(groups) > 1:
+        # Conflicting metadata between .post.json and .kit.json -> fail closed!
+        return ""
+    # Deterministic precedence: first candidate (.post.json if present)
+    return resolved_topics[0][1]
 
 
 def enforce_cli_policy_guard(
