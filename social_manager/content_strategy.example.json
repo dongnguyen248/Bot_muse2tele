@@ -1,0 +1,53 @@
+{
+  "strategy_id": "lieu-nhu-yen-master",
+  "version": "1.0.0",
+  "enabled": false,
+  "timezone": "Asia/Ho_Chi_Minh",
+  "daily_limit": 1,
+  "daily_schedule_time": "08:00",
+  "target_duration_seconds": 30,
+  "min_duration_seconds": 28,
+  "max_duration_seconds": 32,
+  "rotation_start_date": "2026-12-23",
+  "rotation": ["life_philosophy", "fitness"],
+  "platforms": ["fanpage", "tiktok", "youtube"],
+  "publishing_policy": {
+    "enforce_route_guard": true,
+    "require_qa_pass": true,
+    "allow_blind_retry_on_uncertain": false
+  },
+  "canonical_character": {
+    "character_id": "lieu_nhu_yen_v1",
+    "display_name": "Lieu Nhu Yen",
+    "appearance": "Consistent locked reference character identity from Lieu Nhu Yen profile (do not copy browser cookies/credentials).",
+    "voice_style": "Calm, warm, clear, natural pacing locked per series.",
+    "tone": "Supportive, thoughtful, authentic, concise.",
+    "prompt_template": "[Master Strategy: {category}] Create 1 NEW vertical video (9:16, 1080x1920, ~{target_duration}s) featuring canonical character {character_name} ({character_id}). Appearance: {appearance}. Voice: {voice_style}. Tone: {tone}. Topic: {topic}."
+  },
+  "categories": {
+    "life_philosophy": {
+      "enabled": false,
+      "topic_label": "Life Philosophy",
+      "per_day": 1,
+      "window_hours": [7, 22],
+      "seed_themes": [
+        "Discipline is often quieter than motivation: the value of ordinary days",
+        "Outgrowing comparison by measuring who you were six months ago",
+        "Not every opinion deserves a reaction: protecting mental clarity",
+        "How small unglamorous habits quietly reshape the direction of a year"
+      ]
+    },
+    "fitness": {
+      "enabled": false,
+      "topic_label": "Daily Home Fit",
+      "per_day": 1,
+      "window_hours": [6, 22],
+      "seed_themes": [
+        "30-second beginner bodyweight squat form check (no equipment)",
+        "Low-impact side-step cardio to boost energy without jumping",
+        "Wall push-up progression for beginners building upper-body control",
+        "Glute bridge activation: slowing down the top pause"
+      ]
+    }
+  }
+}

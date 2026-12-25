@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .analytics import AnalyticsService
+from .master_strategy import DEFAULT_STRATEGY_CONFIG_PATH, MasterDailyCoordinator, load_master_strategy
 from .content_strategy import (
     DEFAULT_MAX_DURATION_SECONDS,
     DEFAULT_MIN_DURATION_SECONDS,
@@ -95,12 +96,27 @@ class UnifiedChannelManager:
         db_path: Path | str | None = None,
         social_data_dir: Path | str | None = None,
         strategy_config: dict[str, Any] | None = None,
+        strategy_config_path: Path | str | None = None,
     ) -> None:
         self.social = SocialOrchestrator(db_path=db_path, social_data_dir=social_data_dir)
-        self.strategy = ContentStrategyScheduler(db_path=db_path, config=strategy_config)
+        if strategy_config is not None:
+            resolved_cfg = strategy_config
+            self.strategy_config_result: dict[str, Any] = {
+                "status": "valid_enabled" if strategy_config.get("enabled") else "valid_disabled",
+                "valid": True,
+                "enabled": bool(strategy_config.get("enabled")),
+                "errors": [],
+                "config": dict(strategy_config),
+            }
+        else:
+            loaded = load_master_strategy(strategy_config_path or DEFAULT_STRATEGY_CONFIG_PATH)
+            self.strategy_config_result = loaded
+            resolved_cfg = loaded["config"] if loaded.get("valid") else {"enabled": False}
+        self.strategy = ContentStrategyScheduler(db_path=db_path, config=resolved_cfg)
         self.sources = SourceManager(db_path=db_path)
         self.publisher = PublishingManager(db_path=db_path)
         self.analytics = AnalyticsService(db_path=db_path, social_data_dir=social_data_dir)
+        self.master = MasterDailyCoordinator(db_path=self.social.store.db_path)
         with self.social.store._immediate_tx() as conn:
             conn.execute(LEASE_SCHEMA_SQL.strip())
 
