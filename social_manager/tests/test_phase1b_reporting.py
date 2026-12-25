@@ -541,3 +541,57 @@ def test_w2_online_profiles_fn_callback_variants(tmp_path: Path) -> None:
     assert "Health: OK" in out_err
     assert "shadow_observability_status=unavailable" in out_err
     assert "ValueError" in out_err
+
+
+def test_daily_report_executive_summary_single_label_and_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = PHASE0_BACKUP_DIR / "social_manager.db"
+    if not src.is_file():
+        pytest.skip("Phase 0 backup snapshot not present in scratch dir")
+    db = tmp_path / "phase0_fmt_copy.db"
+    shutil.copy2(src, db)
+    svc = _svc(tmp_path, db)
+
+    rep, _ = svc.build_daily_report(
+        report_date="2026-12-24",
+        now=datetime(2026, 12, 24, 20, 0, 0, tzinfo=VN_TZ),
+        allow_new_version=True,
+    )
+    html_out = rep["report_html"]
+    assert html_out.count("Videos published today:") == 1
+    assert html_out.count("Publication details:") == 1
+    assert "• Videos published today: 1\n• Publication details: scope=publishing_jobs_only," in html_out
+
+    # Query failure still renders unavailable cleanly without Publication details line
+    def fail_metrics(*args, **kwargs):
+        return {
+            "status": "unavailable",
+            "source": "publishing_jobs",
+            "source_coverage": "publishing_jobs_only",
+            "covers_legacy_or_external_paths": False,
+            "platform_posts_published": None,
+            "unique_profile_platform_media": None,
+            "unique_videos_published": None,
+            "confirmed_unique_videos": None,
+            "inferred_video_groups": None,
+            "duplicate_publication_records": None,
+            "published_url_recorded_count": None,
+            "publisher_reported_count": None,
+            "multiple_published_urls_per_media": [],
+            "partial_data": True,
+            "unparseable_timestamp_rows": 0,
+            "invalid_or_missing_sha_rows": 0,
+            "error": "query_error:simulated",
+        }
+
+    monkeypatch.setattr(svc, "compute_publication_metrics", fail_metrics)
+    rep_err, _ = svc.build_daily_report(
+        report_date="2026-12-24",
+        now=datetime(2026, 12, 24, 20, 5, 0, tzinfo=VN_TZ),
+        allow_new_version=True,
+    )
+    err_html = rep_err["report_html"]
+    assert err_html.count("Videos published today:") == 1
+    assert "Publication details:" not in err_html
+    assert "• Videos published today: N/A" in err_html
