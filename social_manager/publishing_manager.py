@@ -48,15 +48,28 @@ SUPPORTED_PLATFORMS = ("fanpage", "tiktok", "youtube")
 # classified as `uncertain` so an ambiguous post-submit failure is never blindly retried (R2-M1).
 PRE_SUBMIT_FAILURE_CODES = frozenset({2, 3, 4, 5, 6, 7, 10})
 EXIT_UNCERTAIN_CODE = 8
+EXIT_POLICY_BLOCKED_CODE = 12
 
 
 def classify_exit_code(returncode: int, output_tail: str = "") -> dict[str, Any]:
-    """Fail-closed subprocess exit code classifier (R2-M1)."""
+    """Fail-closed subprocess exit code classifier (R2-M1 + Phase 2.2 preflight guard)."""
     tail = str(output_tail or "")[-300:]
     if returncode == 0:
         return {"ok": True, "status": "published", "error": ""}
     if returncode == EXIT_UNCERTAIN_CODE:
         return {"ok": False, "status": "uncertain", "error": f"exit_8_uncertain: {tail}"}
+    if returncode == EXIT_POLICY_BLOCKED_CODE:
+        # Only treat exit 12 as preflight-blocked when explicitly stamped POLICY_BLOCKED
+        # (guaranteed before browser launch/navigation/upload/submit). Any other exit 12
+        # remains `uncertain` so ambiguous failures are never blindly retried.
+        if "POLICY_BLOCKED" in tail:
+            return {
+                "ok": False,
+                "status": "failed",
+                "reason_code": "policy_blocked_preflight",
+                "error": f"policy_blocked_preflight_exit_12: {tail}",
+            }
+        return {"ok": False, "status": "uncertain", "error": f"ambiguous_exit_12: {tail}"}
     if returncode in PRE_SUBMIT_FAILURE_CODES:
         return {"ok": False, "status": "failed", "error": f"pre_submit_exit_{returncode}: {tail}"}
     return {"ok": False, "status": "uncertain", "error": f"ambiguous_exit_{returncode}: {tail}"}
