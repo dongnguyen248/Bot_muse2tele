@@ -503,8 +503,95 @@ def finish(item: Path, ok: bool, folder: str = "") -> None:
 LAST_OUTPUT = ""  # output cua lan chay script gan nhat (doc YOUTUBE_URL...)
 
 
+def _check_policy_before_subprocess(args: list[str], *, post_map_path: Path | None = None) -> tuple[bool, str]:
+    """
+    Phase 2.2: Final subprocess boundary guard in auto_post.py.
+    Skips ONLY read-only/dry-run flags (--list-pages, --check-account, --list-channels, --no-post, --dry-run).
+    Blocks any publishing subprocess failing PublishingPolicyGuard (exit code 12).
+    """
+    if not args:
+        return True, ""
+    readonly_flags = {"--list-pages", "--check-account", "--list-channels", "--no-post", "--dry-run", "--login"}
+    if any(f in readonly_flags for f in args):
+        return True, ""
+    script = Path(args[0]).name.lower()
+    plat_map = {
+        "fanpage_post.py": "fanpage",
+        "fb_personal_post.py": "fb_personal",
+        "tiktok_post.py": "tiktok",
+        "youtube_post.py": "youtube",
+    }
+    if script not in plat_map:
+        return True, ""
+
+    def _opt(flag: str) -> str:
+        if flag in args:
+            i = args.index(flag)
+            if i + 1 < len(args):
+                return str(args[i + 1])
+        return ""
+
+    platform = plat_map[script]
+    topic = _opt("--topic")
+    folder = _opt("--folder")
+    fname = _opt("--file")
+    video = _opt("--video") or _opt("--image") or (str(Path(folder) / fname) if folder and fname else "")
+    dest_id = _opt("--expect-account") or _opt("--expect-channel") or _opt("--profile")
+    if script == "fanpage_post.py":
+        plan_file = _opt("--plan")
+        sys.path.insert(0, str(ROOT_DIR))
+        from social_manager.publishing_guard import enforce_cli_policy_guard
+
+        if not plan_file or not Path(plan_file).is_file():
+            return False, "missing_destination:Missing or invalid --plan file for fanpage_post.py"
+        try:
+            pj = json.loads(Path(plan_file).read_text(encoding="utf-8"))
+            jobs = pj.get("jobs") if isinstance(pj, dict) else (pj if isinstance(pj, list) else [])
+        except (OSError, ValueError):
+            return False, "invalid_plan_json"
+        if not jobs:
+            return False, "missing_destination:No jobs found in fanpage plan JSON."
+        for idx, job in enumerate(jobs):
+            if not isinstance(job, dict):
+                return False, f"invalid_plan_job:job[{idx}] is not an object"
+            j_dest = str(job.get("asset_id") or "")
+            j_video = str(job.get("video") or job.get("image") or video or "")
+            j_topic = topic or str(job.get("topic") or job.get("category") or "")
+            verdict = enforce_cli_policy_guard(
+                platform=platform,
+                channel_id=j_dest,
+                topic=j_topic,
+                media_path=j_video or None,
+                post_map_path=post_map_path or MAP_FILE,
+                source=f"auto_post:{script}",
+            )
+            if not verdict["allowed"]:
+                return False, f"{verdict['reason_code']}:{verdict['detail']}"
+        return True, ""
+
+    sys.path.insert(0, str(ROOT_DIR))
+    from social_manager.publishing_guard import enforce_cli_policy_guard
+
+    verdict = enforce_cli_policy_guard(
+        platform=platform,
+        channel_id=dest_id,
+        topic=topic,
+        media_path=video or None,
+        post_map_path=post_map_path or MAP_FILE,
+        source=f"auto_post:{script}",
+    )
+    if not verdict["allowed"]:
+        return False, f"{verdict['reason_code']}:{verdict['detail']}"
+    return True, ""
+
+
 def run_script(args: list[str]) -> int:
     global LAST_OUTPUT
+    allowed, reason = _check_policy_before_subprocess(args)
+    if not allowed:
+        log(f"BLOCKED (policy guard exit 12): {' '.join(args)} -> {reason}")
+        LAST_OUTPUT = f"POLICY_BLOCKED: {reason}\n"
+        return 12
     cmd = [sys.executable, *args]
     log("Chay: " + " ".join(args))
     log_file = LOG_DIR / "auto_post.log"

@@ -351,9 +351,24 @@ def main() -> None:
                     help="@username TikTok phai dang nhap o profile (Bang dang bai); khac thi khong dang, ma thoat 6")
     ap.add_argument("--no-post", action="store_true", help="Chay thu: KHONG bam Dang")
     ap.add_argument("--keep-open", action="store_true", help="Khong dong profile du chinh script mo no")
+    ap.add_argument("--topic", default="", help="Chu de noi dung de kiem tra PublishingPolicyGuard")
     a = ap.parse_args()
     if not a.check_account and not (a.folder and a.file):
         ap.error("can --folder va --file (hoac --check-account)")
+    if not a.check_account and not a.no_post:
+        root_dir = Path(__file__).resolve().parent.parent
+        sys.path.insert(0, str(root_dir))
+        from social_manager.publishing_guard import EXIT_POLICY_BLOCKED, enforce_cli_policy_guard
+        verdict = enforce_cli_policy_guard(
+            platform="tiktok",
+            channel_id=a.expect_account,
+            topic=a.topic,
+            media_path=Path(a.folder) / a.file if a.folder and a.file else None,
+            source="cli:tiktok_post",
+        )
+        if not verdict["allowed"]:
+            print(f"POLICY_BLOCKED ({verdict['reason_code']}): {verdict['detail']}", file=sys.stderr)
+            sys.exit(EXIT_POLICY_BLOCKED)
     caption = a.caption
     if a.caption_file:
         caption = Path(a.caption_file).read_text(encoding="utf-8")

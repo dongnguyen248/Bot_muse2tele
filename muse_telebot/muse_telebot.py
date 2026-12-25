@@ -8729,6 +8729,52 @@ def review_card_decide(c, action, rid):
     m = c.message
     new_status = {"go": "duyet", "gt": "duyet", "rk": "kit", "rv": "lam_lai", "ra": "lam_lai"}[action]
 
+    # Phase 2.2: Validate topic-to-destination policy BEFORE modifying review state or deleting .review.json!
+    if action in ("go", "gt"):
+        _peek = (load_state().get("post_reviews") or {}).get(rid)
+        if _peek and _peek.get("status") == "cho_duyet":
+            _vpath = Path(_peek.get("dest") or "")
+            _prof = _peek.get("profile") or _vpath.parent.name
+            _kit = post_kit.load_kit(_vpath) if _vpath.is_file() else {}
+            _topic = (_kit or {}).get("topic") or ""
+            try:
+                from social_manager.publishing_guard import (
+                    PublishingPolicyGuard,
+                    audit_policy_decision,
+                    load_channel_topics,
+                )
+                _ch_topics, _ch_err = load_channel_topics()
+                _routes_raw = post_routes.load_map().get("routes") if hasattr(post_routes, "load_map") else {}
+                _dest = (_routes_raw or {}).get(_prof) or {}
+                if _ch_err:
+                    _verdict = {
+                        "allowed": False, "status": "BLOCKED", "reason_code": "policy_unavailable",
+                        "detail": _ch_err, "resolved_category": _topic, "checked_destinations": [],
+                    }
+                else:
+                    _verdict = PublishingPolicyGuard.validate(
+                        content_category=_topic,
+                        destination=_dest,
+                        channel_topic_mapping=_ch_topics,
+                    )
+                audit_policy_decision(_verdict, source="manual_review_card", correlation_id=str(rid), external_action_attempted=False)
+                if not _verdict.get("allowed"):
+                    logger.warning(f"{_prof}: CHAN duyet tay {rid} ({_vpath.name}): {_verdict.get('reason_code')} — {_verdict.get('detail')}")
+                    bot.answer_callback_query(c.id, f"BLOCKED: {_verdict.get('reason_code')}")
+                    bot.reply_to(
+                        m,
+                        f"⛔ <b>BLOCKED ({html.escape(str(_verdict.get('reason_code')))})</b>: "
+                        f"{html.escape(str(_verdict.get('detail')))}\n"
+                        f"Giữ nguyên file chờ duyệt để bạn kiểm tra.",
+                        parse_mode="HTML",
+                    )
+                    return
+            except Exception as _ge:
+                logger.warning(f"{_prof}: CHAN duyet tay {rid}: guard_error={type(_ge).__name__}")
+                bot.answer_callback_query(c.id, "BLOCKED: policy_guard_error")
+                bot.reply_to(m, f"⛔ <b>BLOCKED (policy_guard_error)</b>: {html.escape(type(_ge).__name__)}. Giữ nguyên file chờ duyệt.", parse_mode="HTML")
+                return
+
     def take(state):
         r = (state.get("post_reviews") or {}).get(rid)
         if not r or r.get("status") != "cho_duyet":

@@ -1101,11 +1101,38 @@ def main() -> None:
     ap.add_argument("--comment", action="store_true", help="Comment vao video da len song (job toi gio comment)")
     ap.add_argument("--no-post", action="store_true", help="Chay thu, KHONG bam Dang/Len lich/Enter comment")
     ap.add_argument("--keep-open", action="store_true", help="Khong dong profile du chinh script mo no")
+    ap.add_argument("--topic", default="", help="Chu de noi dung de kiem tra PublishingPolicyGuard")
     a = ap.parse_args()
     if a.login:
         sys.exit(login(a))
     if not a.list_pages and not a.plan:
         ap.error("can --plan (hoac --list-pages / --login)")
+    if not a.list_pages and not a.no_post:
+        root_dir = Path(__file__).resolve().parent.parent
+        sys.path.insert(0, str(root_dir))
+        from social_manager.publishing_guard import EXIT_POLICY_BLOCKED, enforce_cli_policy_guard
+        try:
+            pj = json.loads(Path(a.plan).read_text(encoding="utf-8"))
+            jobs = pj.get("jobs") if isinstance(pj, dict) else (pj if isinstance(pj, list) else [])
+        except (OSError, ValueError):
+            print("POLICY_BLOCKED: invalid_plan_json", file=sys.stderr)
+            sys.exit(EXIT_POLICY_BLOCKED)
+        if not jobs:
+            print("POLICY_BLOCKED (missing_destination): No jobs found in plan JSON.", file=sys.stderr)
+            sys.exit(EXIT_POLICY_BLOCKED)
+        for idx, job in enumerate(jobs):
+            if not isinstance(job, dict):
+                print(f"POLICY_BLOCKED: invalid_plan_job[{idx}]", file=sys.stderr)
+                sys.exit(EXIT_POLICY_BLOCKED)
+            dest_id = str(job.get("asset_id") or "")
+            media_p = str(job.get("video") or job.get("image") or "")
+            topic_val = a.topic or str(job.get("topic") or job.get("category") or "")
+            verdict = enforce_cli_policy_guard(
+                platform="fanpage", channel_id=dest_id, topic=topic_val, media_path=media_p or None, source="cli:fanpage_post"
+            )
+            if not verdict["allowed"]:
+                print(f"POLICY_BLOCKED ({verdict['reason_code']}): {verdict['detail']}", file=sys.stderr)
+                sys.exit(EXIT_POLICY_BLOCKED)
     sys.exit(run(a))
 
 

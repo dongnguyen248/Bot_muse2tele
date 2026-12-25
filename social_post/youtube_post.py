@@ -718,7 +718,23 @@ def main():
     ap.add_argument("--no-altered", action="store_true", help="khong danh dau noi dung tong hop / AI")
     ap.add_argument("--no-post", action="store_true", help="chay thu: dung truoc khi xuat ban")
     ap.add_argument("--keep-open", action="store_true")
-    sys.exit(run(ap.parse_args()))
+    ap.add_argument("--topic", default="", help="Chu de noi dung de kiem tra PublishingPolicyGuard")
+    a = ap.parse_args()
+    if not a.list_channels and not a.thumbs_only and not a.no_post:
+        root_dir = Path(__file__).resolve().parent.parent
+        sys.path.insert(0, str(root_dir))
+        from social_manager.publishing_guard import EXIT_POLICY_BLOCKED, enforce_cli_policy_guard
+        verdict = enforce_cli_policy_guard(
+            platform="youtube",
+            channel_id=a.expect_channel,
+            topic=a.topic,
+            media_path=Path(a.folder) / a.file if a.folder and a.file else None,
+            source="cli:youtube_post",
+        )
+        if not verdict["allowed"]:
+            print(f"POLICY_BLOCKED ({verdict['reason_code']}): {verdict['detail']}", file=sys.stderr)
+            sys.exit(EXIT_POLICY_BLOCKED)
+    sys.exit(run(a))
 
 
 if __name__ == "__main__":
