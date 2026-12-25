@@ -554,8 +554,8 @@ def _check_policy_before_subprocess(args: list[str], *, post_map_path: Path | No
         for idx, job in enumerate(jobs):
             if not isinstance(job, dict):
                 return False, f"invalid_plan_job:job[{idx}] is not an object"
-            j_dest = str(job.get("asset_id") or "")
-            j_video = str(job.get("video") or job.get("image") or video or "")
+            j_dest = str(job.get("asset_id") or job.get("page_id") or "")
+            j_video = str(job.get("video_file") or job.get("video") or job.get("image") or video or "")
             j_topic = topic or str(job.get("topic") or job.get("category") or "")
             verdict = enforce_cli_policy_guard(
                 platform=platform,

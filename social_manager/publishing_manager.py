@@ -173,6 +173,7 @@ def build_fanpage_plan(
     video_cover: str = "",
     video_delay_hours: float = 0,
     video_at: str = "",
+    asset_id: str = "",
 ) -> list[dict[str, Any]]:
     """Builds and validates a `fanpage_jobs`-compatible JSON plan for `fanpage_post.py --plan`."""
     if not str(page or "").strip():
@@ -190,6 +191,8 @@ def build_fanpage_plan(
         "photo_status": "done" if not photo_files else "pending",
         "video_status": "pending",
     }
+    if str(asset_id or "").strip():
+        job["asset_id"] = str(asset_id).strip()
     if not photo_files:
         job["video_at"] = str(video_at or datetime.now().isoformat(timespec="minutes"))
     return [job]
@@ -494,8 +497,9 @@ class FoxProfilePublishingCallback:
             if not video_path:
                 return {"ok": False, "status": "failed", "error": "missing_video_path"}
             page_name = str(fanpages[0]["name"])
+            page_asset_id = str(fanpages[0].get("asset_id") or fanpages[0].get("id") or "").strip()
             caption = str(job.get("caption") or "").strip() or self._load_post_json_caption(video_path, "fanpage")
-            plan = build_fanpage_plan(page=page_name, video_file=video_path, video_caption=caption)
+            plan = build_fanpage_plan(page=page_name, video_file=video_path, video_caption=caption, asset_id=page_asset_id)
             plan_path = write_fanpage_plan(plan, self.plans_dir / f"cm_{safe_cid}_fanpage.json")
             kwargs["plan_path"] = str(plan_path)
             kwargs["only_pages"] = [page_name]

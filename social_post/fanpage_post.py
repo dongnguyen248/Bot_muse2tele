@@ -956,9 +956,9 @@ def run(a) -> int:
                 return EXIT_POLICY_BLOCKED
             verdict = enforce_cli_policy_guard(
                 platform="fanpage",
-                channel_id=str(job.get("asset_id") or ""),
+                channel_id=str(job.get("asset_id") or job.get("page_id") or ""),
                 topic=a_topic or str(job.get("topic") or job.get("category") or ""),
-                media_path=str(job.get("video") or job.get("image") or "") or None,
+                media_path=str(job.get("video_file") or job.get("video") or job.get("image") or "") or None,
                 post_map_path=pm_override,
                 source="func:fanpage_post.run",
             )
@@ -1156,8 +1156,8 @@ def main() -> None:
             if not isinstance(job, dict):
                 print(f"POLICY_BLOCKED: invalid_plan_job[{idx}]", file=sys.stderr)
                 sys.exit(EXIT_POLICY_BLOCKED)
-            dest_id = str(job.get("asset_id") or "")
-            media_p = str(job.get("video") or job.get("image") or "")
+            dest_id = str(job.get("asset_id") or job.get("page_id") or "")
+            media_p = str(job.get("video_file") or job.get("video") or job.get("image") or "")
             topic_val = a.topic or str(job.get("topic") or job.get("category") or "")
             verdict = enforce_cli_policy_guard(
                 platform="fanpage", channel_id=dest_id, topic=topic_val, media_path=media_p or None, source="cli:fanpage_post"
