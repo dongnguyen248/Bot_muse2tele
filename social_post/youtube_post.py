@@ -600,6 +600,22 @@ def run(a):
     thumbs = [Path(t) if Path(t).is_absolute() else (Path(a.folder) / t) for t in a.thumbs or []]
     if a.list_channels:
         return run_list_channels(a)
+    # Phase 2.2+: Enforce PublishingPolicyGuard at run() boundary so direct Python imports cannot bypass.
+    if not getattr(a, "thumbs_only", False) and not getattr(a, "no_post", False):
+        root_dir = Path(__file__).resolve().parent.parent
+        sys.path.insert(0, str(root_dir))
+        from social_manager.publishing_guard import EXIT_POLICY_BLOCKED, enforce_cli_policy_guard
+        verdict = enforce_cli_policy_guard(
+            platform="youtube",
+            channel_id=str(getattr(a, "expect_channel", "") or ""),
+            topic=str(getattr(a, "topic", "") or ""),
+            media_path=video if a.file else None,
+            post_map_path=getattr(a, "post_map_path", None),
+            source="func:youtube_post.run",
+        )
+        if not verdict["allowed"]:
+            log(f"POLICY_BLOCKED ({verdict['reason_code']}): {verdict['detail']}")
+            return EXIT_POLICY_BLOCKED
     if not a.file and not a.thumbs_only:
         log("Thieu --file")
         return EXIT_NO_FILE

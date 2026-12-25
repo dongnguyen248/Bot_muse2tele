@@ -265,8 +265,25 @@ def check_account(fb, expected: str, always: bool = False) -> None:
 
 def run(folder: str, file: str, profile: str, post_wait: float = 30, upload_wait: float = 600,
         max_post_attempts: int = 5, no_post: bool = False, keep_open: bool = False,
-        caption_text: str | None = None, expect_account: str = "", check_only: bool = False) -> int:
+        caption_text: str | None = None, expect_account: str = "", check_only: bool = False,
+        topic: str = "", post_map_path: Path | str | None = None) -> int:
     video_path = Path(folder) / file
+    # Phase 2.2+: Enforce PublishingPolicyGuard at run() boundary so direct Python imports cannot bypass.
+    if not check_only and not no_post:
+        root_dir = Path(__file__).resolve().parent.parent
+        sys.path.insert(0, str(root_dir))
+        from social_manager.publishing_guard import EXIT_POLICY_BLOCKED, enforce_cli_policy_guard
+        verdict = enforce_cli_policy_guard(
+            platform="tiktok",
+            channel_id=expect_account,
+            topic=topic,
+            media_path=video_path if (folder and file) else None,
+            post_map_path=post_map_path,
+            source="func:tiktok_post.run",
+        )
+        if not verdict["allowed"]:
+            log(f"POLICY_BLOCKED ({verdict['reason_code']}): {verdict['detail']}")
+            return EXIT_POLICY_BLOCKED
     if not check_only and not video_path.is_file():
         log(f"Khong tim thay file: {video_path}")
         return EXIT_NO_FILE

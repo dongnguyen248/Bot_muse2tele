@@ -613,9 +613,27 @@ def run(
     upload_wait: float = 600.0,
     skip_dryrun_check: bool = False,
     image_path: Path | None = None,
+    topic: str = "",
+    post_map_path: Path | str | None = None,
 ) -> int:
     """Chay luong dang video hoac anh+chu len trang ca nhan Facebook (fail-closed)."""
     t0 = time.time()
+    # Phase 2.2+: Enforce PublishingPolicyGuard at run() boundary so direct Python imports cannot bypass.
+    if not dry_run:
+        root_dir = Path(__file__).resolve().parent.parent
+        sys.path.insert(0, str(root_dir))
+        from social_manager.publishing_guard import EXIT_POLICY_BLOCKED, enforce_cli_policy_guard
+        verdict = enforce_cli_policy_guard(
+            platform="fb_personal",
+            channel_id=profile,
+            topic=topic,
+            media_path=video_path or image_path,
+            post_map_path=post_map_path,
+            source="func:fb_personal_post.run",
+        )
+        if not verdict["allowed"]:
+            log(f"POLICY_BLOCKED ({verdict['reason_code']}): {verdict['detail']}")
+            return EXIT_POLICY_BLOCKED
     if fb_safety.is_emergency_stopped():
         log("DUNG KHAN CAP: phat hien file data/fb_personal.STOP -> ngung moi tac vu fb_personal")
         return EXIT_COOLDOWN
