@@ -107,7 +107,7 @@ channel_manager = UnifiedChannelManager()
 sm_orch = channel_manager.social
 daily_mgmt_scheduler: DailyManagementReportScheduler | None = None
 stage_d_loop: StageDOrchestratorLoop | None = None
-weekly_script_bank_scheduler: Any | None = None
+weekly_script_bank_scheduler = None
 import browser_keeper  # noqa: E402  (tat trinh duyet Muse ranh lau, mo lai khi co viec, khoi dong lai dinh ky)
 import auto_review  # noqa: E402  (tu duyet dang theo chu de / tag khi diem bot dat nguong, /tuduyet)
 import video_names  # noqa: E402  (quy tac dat ten video theo tieu de: chong dang trung, ban sua thay ban cu)
