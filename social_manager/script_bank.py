@@ -158,6 +158,10 @@ class ScriptBank:
                 (cid,),
             ).fetchone()
             if existing:
+                if existing["category"] != cat:
+                    raise ValueError(
+                        f"Campaign {cid} already holds script for category '{existing['category']}', not '{cat}'"
+                    )
                 return dict(existing)
             row = conn.execute(
                 "SELECT * FROM script_bank WHERE category=? AND status='UNUSED' ORDER BY id LIMIT 1",
@@ -182,12 +186,57 @@ class ScriptBank:
             return cur.rowcount == 1
 
     def release_reservation(self, script_id: str, campaign_id: str) -> bool:
+        """Releases RESERVED back to UNUSED only before generation enters UNCERTAIN state."""
         with self._immediate_tx() as conn:
             cur = conn.execute(
                 "UPDATE script_bank SET status='UNUSED', campaign_id='', reserved_at='' WHERE script_id=? AND campaign_id=? AND status='RESERVED'",
                 (script_id, campaign_id),
             )
             return cur.rowcount == 1
+
+    def mark_uncertain(self, script_id: str, campaign_id: str) -> bool:
+        """Marks a RESERVED script as UNCERTAIN so blind release/reuse is blocked until reconciled."""
+        with self._immediate_tx() as conn:
+            cur = conn.execute(
+                "UPDATE script_bank SET status='UNCERTAIN' WHERE script_id=? AND campaign_id=? AND status='RESERVED'",
+                (script_id, campaign_id),
+            )
+            return cur.rowcount == 1
+
+    def reconcile_uncertain(
+        self, script_id: str, campaign_id: str, outcome: str, *, now: datetime | None = None
+    ) -> bool:
+        """Explicitly reconciles UNCERTAIN -> CONSUMED or UNUSED."""
+        out = str(outcome or "").strip().upper()
+        if out not in ("CONSUMED", "UNUSED"):
+            raise ValueError(f"Unsupported reconciliation outcome: {outcome}")
+        ts = _now_vn(now).isoformat(timespec="seconds")
+        with self._immediate_tx() as conn:
+            if out == "CONSUMED":
+                cur = conn.execute(
+                    "UPDATE script_bank SET status='CONSUMED', consumed_at=? WHERE script_id=? AND campaign_id=? AND status='UNCERTAIN'",
+                    (ts, script_id, campaign_id),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE script_bank SET status='UNUSED', campaign_id='', reserved_at='' WHERE script_id=? AND campaign_id=? AND status='UNCERTAIN'",
+                    (script_id, campaign_id),
+                )
+            return cur.rowcount == 1
+
+    def refill_all_categories(
+        self,
+        generator_fn: Callable[[str, int], list[dict[str, str]]],
+        *,
+        categories: tuple[str, ...] = ("fitness", "life_philosophy"),
+        target_min: int = DEFAULT_TARGET_MIN_SCRIPTS,
+        now: datetime | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Refills every official category independently to `target_min` unused scripts."""
+        return {
+            cat: self.refill_if_needed(cat, generator_fn, target_min=target_min, now=now)
+            for cat in categories
+        }
 
     @staticmethod
     def is_weekly_refill_window(now: datetime | None = None) -> bool:
