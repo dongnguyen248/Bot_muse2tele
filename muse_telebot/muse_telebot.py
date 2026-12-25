@@ -15128,6 +15128,7 @@ def main():
                 channel_manager,
                 _resolve_cm_profile(),
                 config=cm_config,
+                interval_seconds=float(cm_config.get("poll_interval_seconds") or 300.0),
                 dispatch_fn=_muse_adapter,
                 publish_fn=_pub_cb,
                 canary_guard=_canary_guard,
@@ -15139,7 +15140,15 @@ def main():
             )
             if _sd_loop.start():
                 stage_d_loop = _sd_loop
-                logger.info("StageDOrchestratorLoop started (profile=%s, canary_id=%s).", _sd_loop.profile, _canary_id or "none")
+                _sr = getattr(channel_manager, "strategy_config_result", {}) or {}
+                logger.info(
+                    "StageDOrchestratorLoop started (profile=%s, canary_id=%s, interval=%.0fs, strategy_status=%s, strategy_errors=%s).",
+                    _sd_loop.profile,
+                    _canary_id or "none",
+                    _sd_loop.interval_seconds,
+                    _sr.get("status", "unknown"),
+                    _sr.get("errors") or [],
+                )
         except Exception:
             stage_d_loop = None
             logger.exception("StageDOrchestratorLoop failed to start; continuing bot polling.")

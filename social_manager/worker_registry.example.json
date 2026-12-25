@@ -1,0 +1,25 @@
+{
+  "description": "Four interchangeable Muse execution workers sharing one canonical Master Strategy. No passwords, cookies, or session tokens allowed.",
+  "workers": [
+    {
+      "worker_id": "worker-1",
+      "profile": "Lieu Nhu Yen",
+      "enabled": true
+    },
+    {
+      "worker_id": "worker-2",
+      "profile": "dacdong.na",
+      "enabled": true
+    },
+    {
+      "worker_id": "worker-3",
+      "profile": "dacdong.hcm",
+      "enabled": true
+    },
+    {
+      "worker_id": "worker-4",
+      "profile": "dtaolaixe",
+      "enabled": true
+    }
+  ]
+}
