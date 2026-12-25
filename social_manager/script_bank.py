@@ -15,7 +15,9 @@ Never executes implicit DDL on import; call `init_script_bank_schema()` explicit
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
@@ -43,6 +45,15 @@ CREATE TABLE IF NOT EXISTS script_bank (
     consumed_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_script_bank_cat_status ON script_bank(category, status, id);
+CREATE TABLE IF NOT EXISTS script_bank_weekly_runs (
+    period_key TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    owner_id TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL DEFAULT '',
+    report_json TEXT NOT NULL DEFAULT '{}',
+    error_detail TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -280,3 +291,212 @@ class ScriptBank:
             "duplicates": duplicates,
             "unused_after": self.count_unused(category),
         }
+
+
+def format_weekly_report(report: dict[str, Any]) -> str:
+    """Renders a concise Telegram-ready report from actual DB counts."""
+    status = str(report.get("status") or "UNKNOWN").upper()
+    period = str(report.get("period_key") or "?")
+    lines = [f"Weekly Script Bank Refill ({period}): {status}"]
+    if status == "MISSING_PROVIDER":
+        lines.append("Reason: No text-generation provider configured (Muse video credits NOT consumed).")
+        return "\n".join(lines)
+    if report.get("error"):
+        lines.append(f"Error: {report['error']}")
+    cats = report.get("categories") or {}
+    for cat, stats in cats.items():
+        if not isinstance(stats, dict):
+            continue
+        ok_flag = "OK" if stats.get("meets_target") else "SHORT"
+        lines.append(
+            f"- {cat}: before={stats.get('unused_before', 0)}, after={stats.get('unused_after', 0)}, "
+            f"added={stats.get('added', 0)}, dup={stats.get('duplicates', 0)}, target={stats.get('target_min', 7)} [{ok_flag}]"
+        )
+    return "\n".join(lines)
+
+
+class WeeklyScriptBankScheduler:
+    """
+    Background scheduler for Monday 07:00 Asia/Ho_Chi_Minh Script Bank refill.
+    Follows the same daemon-thread pattern as DailyManagementReportScheduler:
+      - At-most-once per ISO week (`period_key`), persisted in `script_bank_weekly_runs`.
+      - Atomic BEGIN IMMEDIATE claim prevents concurrent double execution.
+      - Safe catch-up after downtime (if Monday 07:00 VN was missed).
+      - Honest MISSING_PROVIDER reporting when no text-generation provider is configured.
+    """
+
+    def __init__(
+        self,
+        bank: ScriptBank,
+        *,
+        generator_fn: Callable[[str, int], list[dict[str, str]]] | None = None,
+        notify_fn: Callable[[str], Any] | None = None,
+        categories: tuple[str, ...] = ("fitness", "life_philosophy"),
+        target_min: int = DEFAULT_TARGET_MIN_SCRIPTS,
+        poll_interval_seconds: float = 60.0,
+        owner_id: str = "",
+    ) -> None:
+        self.bank = bank
+        self.generator_fn = generator_fn
+        self.notify_fn = notify_fn
+        self.categories = tuple(categories)
+        self.target_min = int(target_min)
+        self.poll_interval_seconds = max(1.0, float(poll_interval_seconds))
+        self.owner_id = owner_id or f"weekly-sb-{uuid.uuid4().hex[:8]}"
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @staticmethod
+    def period_key(now: datetime | None = None) -> str:
+        """ISO week key in Asia/Ho_Chi_Minh, e.g. '2026-W53'."""
+        dt = _now_vn(now)
+        iso_year, iso_week, _ = dt.isocalendar()
+        return f"{iso_year}-W{iso_week:02d}"
+
+    @staticmethod
+    def is_refill_due(now: datetime | None = None) -> bool:
+        """
+        True from Monday 07:00 Asia/Ho_Chi_Minh onward within the ISO week
+        (enables safe catch-up after downtime). False Monday 00:00–06:59 VN.
+        """
+        dt = _now_vn(now)
+        if dt.weekday() == 0:
+            return dt.hour > 7 or (dt.hour == 7 and dt.minute >= 0)
+        return True  # Tue-Sun catch-up if current ISO week has no COMPLETED run
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def recover_stale_running(self, max_age_minutes: int = 30, now: datetime | None = None) -> int:
+        """Marks stale interrupted RUNNING claims as FAILED so safe retry can proceed."""
+        cur_dt = _now_vn(now)
+        recovered = 0
+        with self.bank._immediate_tx() as conn:
+            rows = conn.execute(
+                "SELECT period_key, started_at FROM script_bank_weekly_runs WHERE status='RUNNING'"
+            ).fetchall()
+            for row in rows:
+                try:
+                    started = datetime.fromisoformat(row["started_at"])
+                    if started.tzinfo is None:
+                        started = started.replace(tzinfo=VN_TZ)
+                    age_min = (cur_dt - started.astimezone(VN_TZ)).total_seconds() / 60.0
+                except ValueError:
+                    age_min = float(max_age_minutes) + 1.0
+                if age_min >= max_age_minutes:
+                    conn.execute(
+                        "UPDATE script_bank_weekly_runs SET status='FAILED', finished_at=?, error_detail='recovered_stale_running' WHERE period_key=?",
+                        (cur_dt.isoformat(timespec="seconds"), row["period_key"]),
+                    )
+                    recovered += 1
+        return recovered
+
+    def _claim_period(self, pkey: str, now: datetime) -> tuple[bool, str]:
+        ts = _now_vn(now).isoformat(timespec="seconds")
+        with self.bank._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT status FROM script_bank_weekly_runs WHERE period_key=?",
+                (pkey,),
+            ).fetchone()
+            if row:
+                st = str(row["status"]).upper()
+                if st == "COMPLETED":
+                    return False, "already_completed"
+                if st == "RUNNING":
+                    return False, "already_running"
+                conn.execute(
+                    "UPDATE script_bank_weekly_runs SET status='RUNNING', owner_id=?, started_at=?, finished_at='', error_detail='' WHERE period_key=?",
+                    (self.owner_id, ts, pkey),
+                )
+                return True, "claimed_retry"
+            conn.execute(
+                "INSERT INTO script_bank_weekly_runs(period_key, status, owner_id, started_at) VALUES (?, 'RUNNING', ?, ?)",
+                (pkey, self.owner_id, ts),
+            )
+            return True, "claimed_new"
+
+    def _finalize_period(self, pkey: str, status: str, report: dict[str, Any], error_detail: str = "", now: datetime | None = None) -> None:
+        ts = _now_vn(now).isoformat(timespec="seconds")
+        with self.bank._immediate_tx() as conn:
+            conn.execute(
+                "UPDATE script_bank_weekly_runs SET status=?, finished_at=?, report_json=?, error_detail=? WHERE period_key=?",
+                (status, ts, json.dumps(report, ensure_ascii=False), error_detail[:500], pkey),
+            )
+
+    def run_once(self, now: datetime | None = None, *, force: bool = False) -> dict[str, Any]:
+        dt = _now_vn(now)
+        pkey = self.period_key(dt)
+        if not force and not self.is_refill_due(dt):
+            return {"status": "not_due", "period_key": pkey}
+
+        claimed, reason = self._claim_period(pkey, dt)
+        if not claimed:
+            return {"status": reason, "period_key": pkey}
+
+        if self.generator_fn is None:
+            report = {"status": "MISSING_PROVIDER", "period_key": pkey, "categories": {}}
+            self._finalize_period(pkey, "MISSING_PROVIDER", report, "no_text_generator_configured", now=dt)
+            if self.notify_fn:
+                self.notify_fn(format_weekly_report(report))
+            return report
+
+        try:
+            raw_cats = self.bank.refill_all_categories(
+                self.generator_fn,
+                categories=self.categories,
+                target_min=self.target_min,
+                now=dt,
+            )
+            cats_out: dict[str, dict[str, Any]] = {}
+            all_meet = True
+            for cat, stats in raw_cats.items():
+                after_db = self.bank.count_unused(cat)
+                meets = after_db >= self.target_min
+                if not meets:
+                    all_meet = False
+                cats_out[cat] = {
+                    **stats,
+                    "unused_after": after_db,
+                    "target_min": self.target_min,
+                    "meets_target": meets,
+                }
+            final_status = "COMPLETED" if all_meet else "FAILED"
+            report = {
+                "status": final_status,
+                "period_key": pkey,
+                "categories": cats_out,
+                "all_meet_target": all_meet,
+            }
+            self._finalize_period(pkey, final_status, report, "" if all_meet else "below_target_after_refill", now=dt)
+            if self.notify_fn:
+                self.notify_fn(format_weekly_report(report))
+            return report
+        except Exception as exc:
+            report = {"status": "FAILED", "period_key": pkey, "error": type(exc).__name__, "categories": {}}
+            self._finalize_period(pkey, "FAILED", report, f"{type(exc).__name__}: {exc}", now=dt)
+            if self.notify_fn:
+                self.notify_fn(format_weekly_report(report))
+            return report
+
+    def start(self) -> bool:
+        """Starts the single background scheduler thread (idempotent)."""
+        if self.is_running():
+            return False
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._loop, name="WeeklyScriptBankScheduler", daemon=True)
+        self._thread.start()
+        return True
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.recover_stale_running()
+                self.run_once()
+            except Exception:
+                pass
+            self._stop_event.wait(self.poll_interval_seconds)
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
