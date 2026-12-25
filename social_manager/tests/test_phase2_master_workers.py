@@ -116,7 +116,7 @@ def test_unified_channel_manager_loads_strategy_config_path(tmp_path: Path) -> N
 
 
 def test_global_daily_limit_and_concurrent_ticks(tmp_path: Path) -> None:
-    coord = MasterDailyCoordinator(db_path=tmp_path / "db.sqlite")
+    coord = MasterDailyCoordinator(db_path=tmp_path / "db.sqlite", auto_migrate=True)
     _setup_four_workers(coord, all_available=True)
     sr = validate_master_strategy(_sample_strategy(enabled=True))
     now = datetime(2026, 12, 25, 8, 0, 0, tzinfo=VN_TZ)
@@ -140,7 +140,7 @@ def test_global_daily_limit_and_concurrent_ticks(tmp_path: Path) -> None:
 
 
 def test_timezone_boundary_uses_asia_ho_chi_minh(tmp_path: Path) -> None:
-    coord = MasterDailyCoordinator(db_path=tmp_path / "tz.sqlite")
+    coord = MasterDailyCoordinator(db_path=tmp_path / "tz.sqlite", auto_migrate=True)
     _setup_four_workers(coord, all_available=True)
     sr = validate_master_strategy(_sample_strategy(enabled=True))
     # 2026-12-24 17:00 UTC == 2026-12-25 00:00 Asia/Ho_Chi_Minh
@@ -159,7 +159,7 @@ def test_round_robin_rotates_and_persists_across_restart(tmp_path: Path) -> None
     sr = validate_master_strategy(_sample_strategy(enabled=True))
     picked = []
     for d in (25, 26, 27, 28, 29):
-        coord = MasterDailyCoordinator(db_path=db)  # simulate fresh process restart
+        coord = MasterDailyCoordinator(db_path=db, auto_migrate=True)  # simulate fresh process restart
         if d == 25:
             _setup_four_workers(coord, all_available=True)
         now = datetime(2026, 12, d, 8, 0, 0, tzinfo=VN_TZ)
@@ -173,7 +173,7 @@ def test_round_robin_rotates_and_persists_across_restart(tmp_path: Path) -> None
 
 
 def test_ineligible_workers_skipped_and_unknown_never_selected(tmp_path: Path) -> None:
-    coord = MasterDailyCoordinator(db_path=tmp_path / "skip.sqlite")
+    coord = MasterDailyCoordinator(db_path=tmp_path / "skip.sqlite", auto_migrate=True)
     coord.register_workers([
         {"worker_id": "worker-1", "profile": "Lieu Nhu Yen", "enabled": False},
         {"worker_id": "worker-2", "profile": "dacdong.na", "enabled": True},
@@ -202,7 +202,7 @@ def test_ineligible_workers_skipped_and_unknown_never_selected(tmp_path: Path) -
 
 
 def test_canonical_character_preserved_and_single_asset_multi_platform_publish(tmp_path: Path) -> None:
-    coord = MasterDailyCoordinator(db_path=tmp_path / "e2e.sqlite")
+    coord = MasterDailyCoordinator(db_path=tmp_path / "e2e.sqlite", auto_migrate=True)
     _setup_four_workers(coord, all_available=False)
     # Only worker-3 is AVAILABLE
     coord.update_worker_health("worker-3", browser_status="ONLINE", quota_status="CONFIRMED_AVAILABLE")
@@ -251,7 +251,7 @@ def test_a1_route_mismatch_and_qa_failure_block_publishing(tmp_path: Path) -> No
     assert ok is False
     assert "topic_route_mismatch" in reason
 
-    coord = MasterDailyCoordinator(db_path=tmp_path / "qa.sqlite")
+    coord = MasterDailyCoordinator(db_path=tmp_path / "qa.sqlite", auto_migrate=True)
     _setup_four_workers(coord, all_available=True)
     sr = validate_master_strategy(_sample_strategy(enabled=True))
     now = datetime(2026, 12, 25, 8, 0, 0, tzinfo=VN_TZ)  # life_philosophy day
@@ -274,7 +274,7 @@ def test_a1_route_mismatch_and_qa_failure_block_publishing(tmp_path: Path) -> No
 
 
 def test_uncertain_generation_and_crash_recovery_never_blind_retry(tmp_path: Path) -> None:
-    coord = MasterDailyCoordinator(db_path=tmp_path / "rec.sqlite")
+    coord = MasterDailyCoordinator(db_path=tmp_path / "rec.sqlite", auto_migrate=True)
     _setup_four_workers(coord, all_available=True)
     sr = validate_master_strategy(_sample_strategy(enabled=True))
     now = datetime(2026, 12, 25, 8, 0, 0, tzinfo=VN_TZ)
@@ -301,7 +301,7 @@ def test_uncertain_generation_and_crash_recovery_never_blind_retry(tmp_path: Pat
 
 
 def test_readiness_snapshot_honest_reporting(tmp_path: Path) -> None:
-    coord = MasterDailyCoordinator(db_path=tmp_path / "snap.sqlite")
+    coord = MasterDailyCoordinator(db_path=tmp_path / "snap.sqlite", auto_migrate=True)
     _setup_four_workers(coord, all_available=False)
     coord.update_worker_health("worker-1", browser_status="ONLINE", quota_status="EXHAUSTED")
     snap = coord.readiness_snapshot(load_master_strategy(tmp_path / "missing.json"))

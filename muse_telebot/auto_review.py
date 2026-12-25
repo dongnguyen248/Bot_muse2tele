@@ -248,3 +248,17 @@ def wait_note(name, rid, topic="", rule=None, score_value=None, reasons=()) -> s
     return (head + body + " Khi được hỏi về video này hãy báo đúng là đang chờ chủ duyệt (chủ duyệt xong AutoPost mới "
             "đăng theo lịch), đừng báo là đã đăng. Không cần làm lại hay gửi lại video này trừ khi chủ yêu cầu; chỉ "
             "cần trả lời ngắn là đã nhận.")
+
+
+def check_route_policy(topic: str, destinations: dict | None, channel_topics: dict | None) -> dict:
+    """
+    Phase 2.1: Fail-closed route-to-topic policy check for legacy A1 & manual review cards.
+    Delegates to shared social_manager.publishing_guard.PublishingPolicyGuard.
+    """
+    from social_manager.publishing_guard import PublishingPolicyGuard
+
+    return PublishingPolicyGuard.validate(
+        content_category=str(topic or ""),
+        destination=destinations,
+        channel_topic_mapping=channel_topics,
+    )
