@@ -931,9 +931,41 @@ def logged_in() -> bool:
 
 def run(a) -> int:
     global fb
-    fb = FoxProfileBrowser(a.profile, log=log)
     plan_path = Path(a.plan) if a.plan else None
-    jobs = json.loads(plan_path.read_text(encoding="utf-8")) if plan_path else []
+    jobs = []
+    if plan_path:
+        try:
+            pj = json.loads(plan_path.read_text(encoding="utf-8"))
+            jobs = pj.get("jobs") if isinstance(pj, dict) else (pj if isinstance(pj, list) else [])
+        except (OSError, ValueError):
+            log("POLICY_BLOCKED: invalid_plan_json")
+            return 12
+    # Phase 2.2+: Enforce PublishingPolicyGuard at run() boundary so direct Python imports cannot bypass.
+    if not getattr(a, "list_pages", False) and not getattr(a, "no_post", False) and not getattr(a, "comment", False):
+        root_dir = Path(__file__).resolve().parent.parent
+        sys.path.insert(0, str(root_dir))
+        from social_manager.publishing_guard import EXIT_POLICY_BLOCKED, enforce_cli_policy_guard
+        if not jobs:
+            log("POLICY_BLOCKED (missing_destination): No jobs found in plan JSON.")
+            return EXIT_POLICY_BLOCKED
+        a_topic = str(getattr(a, "topic", "") or "")
+        pm_override = getattr(a, "post_map_path", None)
+        for idx, job in enumerate(jobs):
+            if not isinstance(job, dict):
+                log(f"POLICY_BLOCKED: invalid_plan_job[{idx}]")
+                return EXIT_POLICY_BLOCKED
+            verdict = enforce_cli_policy_guard(
+                platform="fanpage",
+                channel_id=str(job.get("asset_id") or ""),
+                topic=a_topic or str(job.get("topic") or job.get("category") or ""),
+                media_path=str(job.get("video") or job.get("image") or "") or None,
+                post_map_path=pm_override,
+                source="func:fanpage_post.run",
+            )
+            if not verdict["allowed"]:
+                log(f"POLICY_BLOCKED ({verdict['reason_code']}): {verdict['detail']}")
+                return EXIT_POLICY_BLOCKED
+    fb = FoxProfileBrowser(a.profile, log=log)
     for j in jobs if not a.comment else []:
         missing = [f for f in job_files(j) if not Path(f).is_file()]
         if missing:

@@ -278,3 +278,79 @@ def test_manual_review_card_validates_before_mutating_state() -> None:
     )
     assert verdict["allowed"] is False
     assert verdict["reason_code"] == "topic_route_mismatch"
+
+
+def test_direct_python_import_run_blocks_all_four_scripts(tmp_path: Path) -> None:
+    """Phase 2.2+: Direct Python imports of *_post.py:run() cannot bypass PublishingPolicyGuard."""
+    import types
+
+    social_post_dir = str(REPO_ROOT / "social_post")
+    if social_post_dir not in sys.path:
+        sys.path.insert(0, social_post_dir)
+    pm = _write_post_map(tmp_path)
+
+    import fanpage_post  # type: ignore
+    import fb_personal_post  # type: ignore
+    import tiktok_post  # type: ignore
+    import youtube_post  # type: ignore
+
+    # 1. fanpage_post.run() blocks mismatched job (and never opens FoxProfileBrowser)
+    plan = tmp_path / "fp_plan.json"
+    plan.write_text(
+        json.dumps({"jobs": [{"asset_id": "1449298061607830", "video": "v.mp4", "topic": "life-philosophy"}]}),
+        encoding="utf-8",
+    )
+    fp_args = types.SimpleNamespace(
+        profile="Lieu Nhu Yen",
+        plan=str(plan),
+        list_pages=False,
+        no_post=False,
+        comment=False,
+        topic="",
+        post_map_path=pm,
+    )
+    with patch.object(fanpage_post, "FoxProfileBrowser") as mock_fp_browser:
+        rc_fp = fanpage_post.run(fp_args)
+    assert rc_fp == EXIT_POLICY_BLOCKED
+    mock_fp_browser.assert_not_called()
+
+    # 2. fb_personal_post.run() blocks mismatched topic before touching emergency stop / browser
+    rc_fbp = fb_personal_post.run(
+        profile="Lieu Nhu Yen",
+        video_path=tmp_path / "v.mp4",
+        topic="life-philosophy",
+        post_map_path=pm,
+    )
+    assert rc_fbp == EXIT_POLICY_BLOCKED
+
+    # 3. tiktok_post.run() blocks mismatched topic before opening FoxSession
+    with patch.object(tiktok_post, "FoxSession") as mock_tt_session:
+        rc_tt = tiktok_post.run(
+            folder=str(tmp_path),
+            file="v.mp4",
+            profile="Lieu Nhu Yen",
+            expect_account="dong.nguyen648",
+            topic="life-philosophy",
+            post_map_path=pm,
+        )
+    assert rc_tt == EXIT_POLICY_BLOCKED
+    mock_tt_session.assert_not_called()
+
+    # 4. youtube_post.run() blocks mismatched topic before opening FoxSession
+    yt_args = types.SimpleNamespace(
+        profile="Lieu Nhu Yen",
+        folder=str(tmp_path),
+        file="v.mp4",
+        thumbs=[],
+        list_channels=False,
+        thumbs_only="",
+        no_post=False,
+        expect_channel="Fitnesstrainer-u9o",
+        topic="life-philosophy",
+        post_map_path=pm,
+    )
+    with patch.object(youtube_post, "FoxSession") as mock_yt_session:
+        rc_yt = youtube_post.run(yt_args)
+    assert rc_yt == EXIT_POLICY_BLOCKED
+    mock_yt_session.assert_not_called()
+
