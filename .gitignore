@@ -62,3 +62,11 @@ muse_telebot/channel_plans_state.tmp
 muse_telebot/browser_keeper.json
 muse_telebot/kho_phim.json
 muse_telebot/kho_phim.json.tmp
+
+# VPS deployment script, SSH keys, and local backup archives
+check_vps.ps1
+!check_vps.ps1.example
+*.key
+*.pem
+logs_vps/
+muse2tele.tar.gz

@@ -5,8 +5,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$Key = "$HOME\.ssh\oci_vps.key"
-$Target = "ubuntu@168.110.44.100"
+# Sao chep file nay thanh check_vps.ps1 va dien thong tin VPS cua ban.
+$Key = "$HOME\.ssh\your_vps.key"
+$Target = "ubuntu@YOUR_VPS_IP"
 $AppDir = "/opt/Muse2Tele"
 $StartAutoPost = if ($NoAutoPost) { "0" } else { "1" }
 
