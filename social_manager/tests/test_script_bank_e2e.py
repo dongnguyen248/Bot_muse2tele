@@ -19,6 +19,7 @@ from social_manager.script_bank import (
     ScriptBank,
     WeeklyScriptBankScheduler,
     build_openai_script_generator,
+    build_template_script_generator,
     check_script_bank_schema,
     init_script_bank_schema,
 )
@@ -135,6 +136,32 @@ def test_muse_telebot_startup_wires_weekly_scheduler_without_auto_ddl() -> None:
     assert "SCRIPT_BANK_MIGRATION_REQUIRED" in src
     assert "check_script_bank_schema(" in src
     assert "WeeklyScriptBankScheduler(" in src
+    assert "build_template_script_generator(" in src
     assert "weekly_script_bank_scheduler.stop(" in src
-    # Must NOT call init_script_bank_schema implicitly inside muse_telebot.py startup
+    # Must NOT require OpenAI API or call init_script_bank_schema implicitly at startup
+    assert "build_openai_script_generator(" not in src
     assert "init_script_bank_schema(" not in src
+
+
+def test_template_script_generator_requires_no_openai_key(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    db = tmp_path / "tpl.db"
+    init_script_bank_schema(db)
+    bank = ScriptBank(db)
+    gen = build_template_script_generator(
+        {"canonical_character": {"character_id": "lieu_nhu_yen_v1", "display_name": "Lieu Nhu Yen"}}
+    )
+    sched = WeeklyScriptBankScheduler(bank, generator_fn=gen, target_min=7)
+    mon_0700 = datetime(2026, 12, 28, 7, 0, tzinfo=VN_TZ)
+    res = sched.run_once(now=mon_0700)
+    assert res["status"] == "COMPLETED"
+    assert bank.count_unused("fitness") == 7
+    assert bank.count_unused("life_philosophy") == 7
+
+    # Honestly tagged as template_plan (never falsely claimed AI-generated)
+    c = sqlite3.connect(str(db))
+    sources = {r[0] for r in c.execute("SELECT DISTINCT source FROM script_bank")}
+    bodies = [r[0] for r in c.execute("SELECT script_text FROM script_bank")]
+    c.close()
+    assert sources == {"template_plan"}
+    assert all("TEMPLATE_PLAN" in b and "Lieu Nhu Yen" in b for b in bodies)

@@ -15219,13 +15219,13 @@ def main():
                     bool(cm_config.get("video_automation_enabled")), channel_manager.get_owner())
     if not admin_id():
         print(f"\n>>> Mo Telegram, tim @{me.username} va gui /start de bat dau cau hinh. <<<\n")
-    # Phase 2.4: Wire WeeklyScriptBankScheduler explicitly (NEVER auto-create DB schema at startup).
+    # Phase 2.4+: Wire WeeklyScriptBankScheduler with deterministic template planner (NO OpenAI API required).
     global weekly_script_bank_scheduler
     try:
         from social_manager.script_bank import (
             ScriptBank,
             WeeklyScriptBankScheduler,
-            build_openai_script_generator,
+            build_template_script_generator,
             check_script_bank_schema,
         )
         _sb_db = ROOT / "social_manager" / "data" / "social_manager.db"
@@ -15238,7 +15238,7 @@ def main():
             weekly_script_bank_scheduler = None
         else:
             _sb_strat = (getattr(channel_manager, "strategy_config_result", {}) or {}).get("config") or {}
-            _sb_gen = build_openai_script_generator(_sb_strat)
+            _sb_gen = build_template_script_generator(_sb_strat)
             _sb_bank = ScriptBank(_sb_db)
             _sb_sched = WeeklyScriptBankScheduler(
                 _sb_bank,
@@ -15248,8 +15248,7 @@ def main():
             if _sb_sched.start():
                 weekly_script_bank_scheduler = _sb_sched
                 logger.info(
-                    "WeeklyScriptBankScheduler started (Monday 07:00 Asia/Ho_Chi_Minh, provider=%s).",
-                    "openai_text" if _sb_gen is not None else "MISSING_PROVIDER",
+                    "WeeklyScriptBankScheduler started (Monday 07:00 Asia/Ho_Chi_Minh, provider=template_plan_no_openai)."
                 )
     except Exception:
         weekly_script_bank_scheduler = None

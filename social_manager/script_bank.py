@@ -101,6 +101,73 @@ def check_script_bank_schema(db_path: Path | str | None = None) -> dict[str, Any
     return {"ready": True, "status": "READY", "missing_tables": []}
 
 
+def build_template_script_generator(
+    canonical_strategy: dict[str, Any] | None = None,
+) -> Callable[[str, int], list[dict[str, str]]]:
+    """
+    Deterministic, zero-OpenAI, zero-cost content-plan & Muse prompt generator.
+    Reuses the canonical Lieu Nhu Yen strategy and category seed themes.
+    Explicitly labeled as `template_plan` (NEVER claimed to be AI-generated prose).
+    """
+    strat = canonical_strategy or {}
+    char_cfg = strat.get("canonical_character") if isinstance(strat.get("canonical_character"), dict) else {}
+    char_id = str(char_cfg.get("character_id") or "lieu_nhu_yen_v1")
+    char_name = str(char_cfg.get("display_name") or "Lieu Nhu Yen")
+    appearance = str(char_cfg.get("appearance") or "Consistent locked Lieu Nhu Yen appearance.")
+    voice_style = str(char_cfg.get("voice_style") or "Calm, warm, clear, natural pacing.")
+    tone = str(char_cfg.get("tone") or "calm, reflective, grounded, authentic storytelling.")
+    target_dur = int(strat.get("target_duration_seconds") or 30)
+    cats_cfg = strat.get("categories") if isinstance(strat.get("categories"), dict) else {}
+
+    default_themes: dict[str, list[str]] = {
+        "fitness": [
+            "30-second beginner bodyweight squat form check (no equipment)",
+            "Low-impact side-step cardio to boost energy without jumping",
+            "Wall push-up progression for beginners building upper-body control",
+            "Glute bridge activation: slowing down the top pause",
+            "Standing core stability routine for posture and balance",
+            "Quick morning shoulder mobility flow for desk workers",
+            "Beginner reverse lunge control and knee alignment check",
+        ],
+        "life_philosophy": [
+            "Quiet discipline builds lasting freedom",
+            "Outgrowing comparison by measuring who you were six months ago",
+            "Not every opinion deserves a reaction: protecting mental clarity",
+            "How small unglamorous habits quietly reshape the direction of a year",
+            "Patience is active steadiness, not passive waiting",
+            "Choosing calm boundaries without guilt or anger",
+            "Consistency on ordinary days matters more than bursts of intensity",
+        ],
+    }
+
+    def _generate(category: str, count: int) -> list[dict[str, str]]:
+        if count <= 0:
+            return []
+        cat_key = str(category or "").strip().lower()
+        cat_meta = cats_cfg.get(cat_key) if isinstance(cats_cfg.get(cat_key), dict) else {}
+        seeds = list(cat_meta.get("seed_themes") or [])
+        for fallback in default_themes.get(cat_key, [f"{cat_key} daily focus"]):
+            if fallback not in seeds:
+                seeds.append(fallback)
+        label = str(cat_meta.get("topic_label") or cat_key)
+        out: list[dict[str, str]] = []
+        for idx in range(count):
+            theme = seeds[idx % len(seeds)]
+            cycle = (idx // len(seeds)) + 1
+            title = theme if cycle == 1 else f"{theme} (variation {cycle})"
+            body = (
+                f"[TEMPLATE_PLAN | Master Strategy: {cat_key}] Create 1 NEW vertical video "
+                f"(9:16, 1080x1920, ~{target_dur}s) featuring canonical character {char_name} ({char_id}). "
+                f"Topic: {label} — {title}. "
+                f"Appearance: {appearance} Voice: {voice_style} Tone: {tone} "
+                f"Note: deterministic template plan (no external LLM used)."
+            )
+            out.append({"title": title, "script_text": body, "source": "template_plan"})
+        return out
+
+    return _generate
+
+
 def build_openai_script_generator(
     canonical_strategy: dict[str, Any] | None = None,
     *,
@@ -355,7 +422,7 @@ class ScriptBank:
                 category,
                 str(item.get("title") or ""),
                 str(item.get("script_text") or ""),
-                source="weekly_refill",
+                source=str(item.get("source") or "weekly_refill"),
                 now=now,
             )
             if res.get("added"):
