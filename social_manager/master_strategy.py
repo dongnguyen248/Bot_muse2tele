@@ -30,7 +30,23 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from zoneinfo import ZoneInfo
 
+from .publishing_guard import PublishingPolicyGuard
 from .video_qa import validate_video_qa
+
+PHASE2_SCHEMA_VERSION = 2
+PHASE2_REQUIRED_TABLES = (
+    "master_daily_campaigns",
+    "muse_worker_registry",
+    "master_rotation_state",
+)
+
+MIGRATION_HISTORY_SQL = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    applied_at TEXT NOT NULL
+);
+"""
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "social_manager.db"
@@ -260,46 +276,112 @@ def build_canonical_prompt(strategy: dict[str, Any], category: str, topic: str) 
 # ---------- Fail-Closed Topic-to-Channel Route Guard ----------
 
 
-def _norm_topic(raw: str) -> str:
-    return str(raw or "").strip().lower().replace("_", "-")
-
-
 def validate_publishing_route(
     category: str,
     destinations: dict[str, list[str]],
     channel_topics: dict[str, list[str]],
 ) -> tuple[bool, str]:
     """
-    Fail-closed guard preventing cross-topic publishing (e.g. life-philosophy -> daily-home-fit).
+    Fail-closed guard delegating to shared PublishingPolicyGuard.
     Never mutates post_map.json or A1 config.
     """
-    cat_norm = _norm_topic(category)
-    if not cat_norm:
-        return False, "missing_category"
-    if not destinations:
-        return False, "no_destinations_configured"
+    verdict = PublishingPolicyGuard.validate(
+        content_category=category,
+        destination=destinations,
+        channel_topic_mapping=channel_topics,
+    )
+    if verdict["allowed"]:
+        return True, verdict["reason_code"]
+    return False, f"{verdict['reason_code']}:{verdict['detail']}"
 
-    # Map canonical aliases
-    compat = {cat_norm}
-    if cat_norm == "fitness":
-        compat.add("daily-home-fit")
-    elif cat_norm == "daily-home-fit":
-        compat.add("fitness")
 
-    mismatches: list[str] = []
-    for plat, ids in destinations.items():
-        for cid in (ids or []):
-            key = f"{str(plat).strip().lower()}:{cid}"
-            allowed_raw = channel_topics.get(key)
-            if not allowed_raw:
-                mismatches.append(f"{key}:unknown_channel_topics")
-                continue
-            allowed = {_norm_topic(t) for t in allowed_raw if str(t).strip()}
-            if not (compat & allowed):
-                mismatches.append(f"{key}:mismatch({cat_norm} not in {sorted(allowed)})")
-    if mismatches:
-        return False, "topic_route_mismatch:" + ";".join(mismatches)
-    return True, "routes_compatible"
+# ---------- Explicit Versioned Database Migrations (Phase 2.1) ----------
+
+
+def check_phase2_schema(db_path: Path | str | None = None) -> dict[str, Any]:
+    """
+    Strictly read-only schema check. NEVER creates or modifies tables.
+    Returns `{ready, status, schema_version, missing_tables}`.
+    """
+    p = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+    if not p.is_file():
+        return {
+            "ready": False,
+            "status": "MIGRATION_REQUIRED",
+            "schema_version": 0,
+            "missing_tables": list(PHASE2_REQUIRED_TABLES),
+        }
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5.0)
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        missing = [t for t in PHASE2_REQUIRED_TABLES if t not in tables]
+        ver = 0
+        if "schema_migrations" in tables:
+            row = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+            ver = int(row[0] or 0) if row else 0
+        ready = (len(missing) == 0)
+        return {
+            "ready": ready,
+            "status": "READY" if ready else "MIGRATION_REQUIRED",
+            "schema_version": ver,
+            "missing_tables": missing,
+        }
+    except Exception as exc:
+        return {
+            "ready": False,
+            "status": "MIGRATION_REQUIRED",
+            "schema_version": 0,
+            "missing_tables": list(PHASE2_REQUIRED_TABLES),
+            "error": f"{type(exc).__name__}:{exc}",
+        }
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def apply_phase2_migrations(db_path: Path | str | None = None) -> dict[str, Any]:
+    """
+    Explicit, atomic, idempotent Phase 2 schema migration.
+    NEVER invoked automatically during normal bot startup.
+    """
+    p = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+    p.parent.mkdir(parents=True, exist_ok=True)
+    ts = now_vn_iso()
+    conn = sqlite3.connect(str(p), timeout=15.0)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=15000;")
+        conn.execute("BEGIN IMMEDIATE;")
+        conn.execute(MIGRATION_HISTORY_SQL.strip())
+        for stmt in MASTER_SCHEMA_SQL.strip().split(";"):
+            s = stmt.strip()
+            if s:
+                conn.execute(s)
+        conn.execute(
+            "INSERT OR IGNORE INTO master_rotation_state(id, last_worker_id, last_campaign_id, updated_at) "
+            "VALUES (1, '', '', ?)",
+            (ts,),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+            (PHASE2_SCHEMA_VERSION, "phase2_four_muse_workers_master", ts),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    # Verify integrity after migration
+    vcon = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5.0)
+    try:
+        integrity = vcon.execute("PRAGMA integrity_check;").fetchone()[0]
+    finally:
+        vcon.close()
+    state = check_phase2_schema(p)
+    return {**state, "integrity_check": integrity, "applied_at": ts}
 
 
 # ---------- Master Daily Coordinator & Worker Pool ----------
@@ -316,17 +398,15 @@ class MasterDailyCoordinator:
       - Crash-safe recovery without blind regeneration or republishing
     """
 
-    def __init__(self, db_path: Path | str | None = None) -> None:
+    def __init__(self, db_path: Path | str | None = None, *, auto_migrate: bool = False) -> None:
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
         self._lock = threading.Lock()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._immediate_tx() as conn:
-            conn.executescript(MASTER_SCHEMA_SQL)
-            conn.execute(
-                "INSERT OR IGNORE INTO master_rotation_state(id, last_worker_id, last_campaign_id, updated_at) "
-                "VALUES (1, '', '', ?)",
-                (now_vn_iso(),),
-            )
+        # Phase 2.1: NEVER implicitly create tables on normal startup unless explicitly opted in.
+        if auto_migrate:
+            apply_phase2_migrations(self.db_path)
+
+    def schema_status(self) -> dict[str, Any]:
+        return check_phase2_schema(self.db_path)
 
     @contextmanager
     def _immediate_tx(self) -> Iterator[sqlite3.Connection]:
@@ -457,6 +537,13 @@ class MasterDailyCoordinator:
         (`master:daily:<YYYY-MM-DD>`) and reserves the next eligible AVAILABLE worker
         using persistent round-robin rotation.
         """
+        schema = self.schema_status()
+        if not schema["ready"]:
+            return {
+                "status": "MIGRATION_REQUIRED",
+                "reason": "missing_tables:" + ",".join(schema.get("missing_tables") or []),
+                "campaign": None,
+            }
         if not strategy_result.get("valid"):
             return {
                 "status": "BLOCKED",
@@ -762,9 +849,24 @@ class MasterDailyCoordinator:
 
     def readiness_snapshot(self, strategy_result: dict[str, Any]) -> dict[str, Any]:
         """Honest readiness summary for /health and daily report (no false ACTIVE)."""
+        schema = self.schema_status()
+        if not schema["ready"]:
+            return {
+                "schema_status": "MIGRATION_REQUIRED",
+                "missing_tables": schema.get("missing_tables") or [],
+                "strategy_status": strategy_result.get("status"),
+                "strategy_enabled": bool(strategy_result.get("enabled")),
+                "strategy_valid": bool(strategy_result.get("valid")),
+                "strategy_errors": list(strategy_result.get("errors") or []),
+                "workers_total": 0,
+                "workers_eligible": [],
+                "workers": [],
+            }
         workers = self.list_workers()
         eligible = [w["worker_id"] for w in workers if w["health_state"] == "AVAILABLE"]
         return {
+            "schema_status": "READY",
+            "schema_version": schema.get("schema_version", 0),
             "strategy_status": strategy_result.get("status"),
             "strategy_enabled": bool(strategy_result.get("enabled")),
             "strategy_valid": bool(strategy_result.get("valid")),
@@ -782,3 +884,14 @@ class MasterDailyCoordinator:
                 for w in workers
             ],
         }
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Phase 2 Master Strategy explicit DB migration tool")
+    ap.add_argument("command", choices=("status", "migrate"))
+    ap.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to SQLite database")
+    args = ap.parse_args()
+    res = check_phase2_schema(args.db) if args.command == "status" else apply_phase2_migrations(args.db)
+    print(json.dumps(res, indent=2, ensure_ascii=False))

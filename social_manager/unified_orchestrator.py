@@ -264,12 +264,18 @@ class UnifiedChannelManager:
         pub_results: dict[str, dict[str, Any]] = {}
         if publish_fn is not None and job["status"] == "completed" and job["qa_status"] == "passed":
             targets = platforms or ["fanpage", "tiktok", "youtube"]
+            from .publishing_guard import load_channel_topics
+            ch_topics, _ch_err = load_channel_topics()
             pub_results = self.publisher.publish_content(
                 job["job_key"],
                 targets,
                 publish_fn,
                 profile=profile,
                 video_path=job["video_path"],
+                content_category=str(job.get("category") or ""),
+                content_metadata={"topic": job.get("topic_label") or "", "category": job.get("category") or ""},
+                channel_topics=ch_topics if not _ch_err else None,
+                enforce_route_guard=True,
             )
 
         return {

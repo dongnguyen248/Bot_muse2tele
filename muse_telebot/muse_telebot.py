@@ -8921,6 +8921,23 @@ def review_auto_approve(rid, rec, video, kit, rule, sc, why, labels, card=None):
     profile = rec.get("profile") or video.parent.name
     label = rec.get("name") or video.name
 
+    # Phase 2.1: Fail-closed topic-to-destination route policy check BEFORE modifying state or deleting .review.json
+    try:
+        from social_manager.publishing_guard import load_channel_topics
+        _ch_topics, _ch_err = load_channel_topics()
+        _routes_raw = post_routes.load_map().get("routes") if hasattr(post_routes, "load_map") else {}
+        _dest = (_routes_raw or {}).get(profile) or {}
+        if _ch_err or not _dest:
+            logger.warning(f"{profile}: CHAN tu duyet {rid} ({video.name}): policy_unavailable ({_ch_err or 'no_routes'})")
+            return
+        _verdict = auto_review.check_route_policy(kit.get("topic") or "", _dest, _ch_topics)
+        if not _verdict.get("allowed"):
+            logger.warning(f"{profile}: CHAN tu duyet {rid} ({video.name}): {_verdict.get('reason_code')} — {_verdict.get('detail')}")
+            return
+    except Exception as _ge:
+        logger.warning(f"{profile}: CHAN tu duyet {rid} ({video.name}): guard_error={type(_ge).__name__}")
+        return
+
     def take(state):  # 2026-11-21 #320: chu bam Duyet trong luc luot quet dang cham diem -> duyet 2 lan, bao trung
         r = (state.get("post_reviews") or {}).get(str(rid))
         if r is not None and r.get("status") not in ("kit", "cho_duyet"):

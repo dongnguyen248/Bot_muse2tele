@@ -932,8 +932,37 @@ class PublishingManager:
         *,
         profile: str = "",
         video_path: str = "",
+        content_category: str = "",
+        content_metadata: dict[str, Any] | None = None,
+        destinations: dict[str, list[str]] | None = None,
+        channel_topics: dict[str, list[str]] | None = None,
+        enforce_route_guard: bool = False,
     ) -> dict[str, dict[str, Any]]:
-        """Publishes independently to every requested platform; one failure never erases others."""
+        """
+        Publishes independently to every requested platform; one failure never erases others.
+        When `enforce_route_guard=True` (or when `channel_topics` + `destinations` are provided),
+        validates topic-to-destination compatibility via PublishingPolicyGuard BEFORE executing.
+        """
+        if enforce_route_guard or (channel_topics is not None and destinations is not None):
+            from .publishing_guard import PublishingPolicyGuard
+
+            verdict = PublishingPolicyGuard.validate(
+                content_category=content_category,
+                content_metadata=content_metadata,
+                destination=destinations,
+                channel_topic_mapping=channel_topics,
+            )
+            if not verdict["allowed"]:
+                return {
+                    _norm_platform(p): {
+                        "status": "blocked",
+                        "blocked": True,
+                        "reason_code": verdict["reason_code"],
+                        "error_message": verdict["detail"],
+                        "publishing_job_id": "",
+                    }
+                    for p in platforms
+                }
         results: dict[str, dict[str, Any]] = {}
         for plat in platforms:
             np = _norm_platform(plat)
