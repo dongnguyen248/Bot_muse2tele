@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Unit tests for Weekly Script Bank integration (isolated SQLite only)."""
+"""Comprehensive unit tests for dual-category Weekly Script Bank (isolated SQLite only)."""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+import pytest
 
 from social_manager.script_bank import ScriptBank, init_script_bank_schema
 
@@ -24,7 +27,6 @@ def test_script_bank_dedup_and_atomic_idempotent_reservation(tmp_path: Path) -> 
     assert r2["reason"] == "duplicate"
     assert bank.count_unused("life_philosophy") == 1
 
-    # Idempotent reservation for same campaign_id
     res_a = bank.reserve_next("life_philosophy", "master:daily:2026-12-26")
     res_b = bank.reserve_next("life_philosophy", "master:daily:2026-12-26")
     assert res_a is not None and res_b is not None
@@ -32,28 +34,85 @@ def test_script_bank_dedup_and_atomic_idempotent_reservation(tmp_path: Path) -> 
     assert res_a["status"] == "RESERVED"
     assert bank.count_unused("life_philosophy") == 0
 
-    # Another campaign cannot consume the reserved script
     assert bank.reserve_next("life_philosophy", "master:daily:2026-12-27") is None
-
-    # Consume works once
     assert bank.mark_consumed(res_a["script_id"], "master:daily:2026-12-26") is True
     assert bank.mark_consumed(res_a["script_id"], "master:daily:2026-12-26") is False
 
+    # Published/consumed scripts cannot be re-added or reused
+    r_dup_pub = bank.add_script("life_philosophy", "Ep 1 retry", "Quiet discipline builds lasting freedom.")
+    assert r_dup_pub["added"] is False
+    assert r_dup_pub["reason"] == "duplicate"
 
-def test_script_bank_release_on_pre_gen_failure(tmp_path: Path) -> None:
+
+def test_dual_category_isolation_and_restart_persistence(tmp_path: Path) -> None:
     db = tmp_path / "sb.db"
     init_script_bank_schema(db)
     bank = ScriptBank(db)
-    bank.add_script("fitness", "Squat", "30-second beginner bodyweight squat form check.")
+
+    bank.add_script("fitness", "Squat", "Beginner bodyweight squat form check.")
+    bank.add_script("life_philosophy", "Patience", "Patience outlasts hurried ambition.")
+
+    # Fitness campaign gets only fitness script
+    rf = bank.reserve_next("fitness", "master:daily:2026-12-25")
+    assert rf is not None and rf["category"] == "fitness"
+
+    # Cross-category lookup with same campaign_id fails closed
+    with pytest.raises(ValueError):
+        bank.reserve_next("life_philosophy", "master:daily:2026-12-25")
+
+    # Life Philosophy campaign gets only life_philosophy script
+    rl = bank.reserve_next("life_philosophy", "master:daily:2026-12-26")
+    assert rl is not None and rl["category"] == "life_philosophy"
+
+    # Simulated restart: fresh ScriptBank instance preserves reservations
+    bank2 = ScriptBank(db)
+    assert bank2.count_unused("fitness") == 0
+    assert bank2.count_unused("life_philosophy") == 0
+    rf2 = bank2.reserve_next("fitness", "master:daily:2026-12-25")
+    assert rf2 is not None and rf2["script_id"] == rf["script_id"]
+
+
+def test_concurrent_reservation_never_double_reserves(tmp_path: Path) -> None:
+    db = tmp_path / "sb.db"
+    init_script_bank_schema(db)
+    bank = ScriptBank(db)
+    bank.add_script("fitness", "Single", "Only one unique fitness script exists.")
+
+    def _claim(cid: str):
+        return ScriptBank(db).reserve_next("fitness", cid)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(_claim, ["master:daily:2026-12-25", "master:daily:2026-12-27"]))
+
+    non_none = [r for r in results if r is not None]
+    assert len(non_none) == 1
+
+
+def test_release_and_uncertain_block_blind_reuse(tmp_path: Path) -> None:
+    db = tmp_path / "sb.db"
+    init_script_bank_schema(db)
+    bank = ScriptBank(db)
+    bank.add_script("fitness", "Bridge", "Glute bridge activation slow pause.")
 
     r = bank.reserve_next("fitness", "master:daily:2026-12-25")
     assert r is not None
-    assert bank.count_unused("fitness") == 0
+    # Pre-gen failure release works
     assert bank.release_reservation(r["script_id"], "master:daily:2026-12-25") is True
     assert bank.count_unused("fitness") == 1
 
+    # Re-reserve and enter UNCERTAIN -> blind release blocked
+    r2 = bank.reserve_next("fitness", "master:daily:2026-12-25")
+    assert r2 is not None
+    assert bank.mark_uncertain(r2["script_id"], "master:daily:2026-12-25") is True
+    assert bank.release_reservation(r2["script_id"], "master:daily:2026-12-25") is False
+    assert bank.count_unused("fitness") == 0
 
-def test_weekly_refill_window_monday_0700_vn_and_target_seven(tmp_path: Path) -> None:
+    # Explicit reconciliation unlocks UNCERTAIN -> CONSUMED
+    assert bank.reconcile_uncertain(r2["script_id"], "master:daily:2026-12-25", "CONSUMED") is True
+    assert bank.count_unused("fitness") == 0
+
+
+def test_weekly_refill_both_categories_monday_0700_vn_idempotent(tmp_path: Path) -> None:
     db = tmp_path / "sb.db"
     init_script_bank_schema(db)
     bank = ScriptBank(db)
@@ -65,17 +124,17 @@ def test_weekly_refill_window_monday_0700_vn_and_target_seven(tmp_path: Path) ->
     assert bank.is_weekly_refill_window(mon_exact) is True
     assert bank.is_weekly_refill_window(tue) is False
 
-    out = bank.refill_if_needed(
-        "life_philosophy",
-        lambda cat, n: [{"title": f"Ep {i}", "script_text": f"Unique script body #{i} for {cat}"} for i in range(n)],
+    res = bank.refill_all_categories(
+        lambda cat, n: [{"title": f"{cat}-{i}", "script_text": f"Unique body {cat} #{i}"} for i in range(n)],
         target_min=7,
         now=mon_exact,
     )
-    assert out["needed"] == 7
-    assert out["added"] == 7
-    assert out["unused_after"] == 7
+    assert res["fitness"]["added"] == 7
+    assert res["life_philosophy"]["added"] == 7
+    assert bank.count_unused("fitness") == 7
+    assert bank.count_unused("life_philosophy") == 7
 
-    # Second run does not over-generate
-    out2 = bank.refill_if_needed("life_philosophy", lambda cat, n: [], target_min=7, now=mon_exact)
-    assert out2["needed"] == 0
-    assert out2["added"] == 0
+    # Repeated tick does not over-generate
+    res2 = bank.refill_all_categories(lambda cat, n: [], target_min=7, now=mon_exact)
+    assert res2["fitness"]["needed"] == 0
+    assert res2["life_philosophy"]["needed"] == 0
