@@ -825,11 +825,26 @@ def main() -> None:
     ap.add_argument("--dry-run", "--no-post", dest="dry_run", action="store_true", help="Chay thu, KHONG bam Dang")
     ap.add_argument("--skip-dryrun-check", action="store_true", help="Bo qua kiem tra marker dry-run (chi dung thu cong)")
     ap.add_argument("--keep-open", action="store_true", help="Khong dong profile sau khi xong")
+    ap.add_argument("--topic", default="", help="Chu de noi dung de kiem tra PublishingPolicyGuard")
     a = ap.parse_args()
 
     cfg = load_fb_personal_config(a.profile)
     image_path = Path(a.image) if a.image else None
     video_path = Path(a.video) if a.video else None
+    if not a.dry_run:
+        root_dir = Path(__file__).resolve().parent.parent
+        sys.path.insert(0, str(root_dir))
+        from social_manager.publishing_guard import EXIT_POLICY_BLOCKED, enforce_cli_policy_guard
+        verdict = enforce_cli_policy_guard(
+            platform="fb_personal",
+            channel_id=a.profile,
+            topic=a.topic,
+            media_path=video_path or image_path,
+            source="cli:fb_personal_post",
+        )
+        if not verdict["allowed"]:
+            print(f"POLICY_BLOCKED ({verdict['reason_code']}): {verdict['detail']}", file=sys.stderr)
+            sys.exit(EXIT_POLICY_BLOCKED)
     mode = a.mode or ("feed" if image_path is not None else cfg["mode"])
     privacy = a.privacy or cfg["privacy"]
     caption = a.caption

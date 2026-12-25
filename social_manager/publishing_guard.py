@@ -24,11 +24,109 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_POST_MAP_PATH = ROOT_DIR / "social_post" / "data" / "post_map.json"
+DEFAULT_POLICY_AUDIT_LOG = Path(__file__).resolve().parent / "data" / "policy_audit.jsonl"
+EXIT_POLICY_BLOCKED = 12
+_VN_TZ = timezone(timedelta(hours=7))
+
+
+def audit_policy_decision(
+    verdict: dict[str, Any],
+    *,
+    source: str,
+    correlation_id: str = "",
+    external_action_attempted: bool = False,
+    log_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """
+    Appends a structured, secret-free policy decision record (JSONL).
+    Never logs credentials, cookies, tokens, or session data.
+    """
+    event = {
+        "timestamp": datetime.now(_VN_TZ).isoformat(timespec="seconds"),
+        "correlation_id": str(correlation_id or ""),
+        "source": str(source or "unknown"),
+        "category": str(verdict.get("resolved_category") or ""),
+        "destinations": list(verdict.get("checked_destinations") or []),
+        "result": str(verdict.get("status") or "BLOCKED"),
+        "reason_code": str(verdict.get("reason_code") or ""),
+        "detail": str(verdict.get("detail") or "")[:300],
+        "external_action_attempted": bool(external_action_attempted),
+    }
+    target = Path(log_path) if log_path is not None else DEFAULT_POLICY_AUDIT_LOG
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return event
+
+
+def resolve_topic_from_kit(media_path: str | Path | None) -> str:
+    """Reads `topic` from adjacent `<stem>.kit.json` (read-only) if present."""
+    if not media_path:
+        return ""
+    p = Path(media_path)
+    candidates = [p.with_suffix(".kit.json"), p.parent / f"{p.stem}.kit.json"]
+    for kp in candidates:
+        if kp.is_file():
+            try:
+                raw = json.loads(kp.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    t = str(raw.get("topic") or raw.get("category") or "").strip()
+                    if t:
+                        return t
+            except (OSError, ValueError):
+                continue
+    return ""
+
+
+def enforce_cli_policy_guard(
+    platform: str,
+    channel_id: str,
+    topic: str = "",
+    *,
+    media_path: str | Path | None = None,
+    post_map_path: Path | str | None = None,
+    source: str = "direct_cli",
+    correlation_id: str = "",
+    audit_log_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """
+    Shared fail-closed boundary guard for direct CLI scripts (`*_post.py`) and
+    `auto_post.py` subprocess calls. Never infers category from profile name.
+    """
+    resolved_topic = str(topic or "").strip() or resolve_topic_from_kit(media_path)
+    ch_topics, err = load_channel_topics(post_map_path)
+    if err:
+        verdict = {
+            "allowed": False,
+            "status": "BLOCKED",
+            "reason_code": "policy_unavailable",
+            "detail": err,
+            "resolved_category": normalize_topic(resolved_topic),
+            "checked_destinations": [f"{str(platform).strip().lower()}:{str(channel_id).strip()}"] if channel_id else [],
+        }
+    else:
+        verdict = PublishingPolicyGuard.validate(
+            content_category=resolved_topic,
+            destination={"platform": platform, "channel_id": channel_id},
+            channel_topic_mapping=ch_topics,
+        )
+    audit_policy_decision(
+        verdict,
+        source=source,
+        correlation_id=correlation_id,
+        external_action_attempted=False,
+        log_path=audit_log_path,
+    )
+    return verdict
 
 TOPIC_ALIASES: dict[str, set[str]] = {
     "fitness": {"fitness", "daily-home-fit"},
