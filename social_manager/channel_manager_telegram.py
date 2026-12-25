@@ -30,6 +30,220 @@ from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
+ROOT_DIR = Path(__file__).resolve().parent.parent
+
+
+def _data_freshness(last_checked_at: str, observed_at: datetime, stale_hours: float = 24.0) -> str:
+    if not last_checked_at:
+        return "unknown"
+    try:
+        txt = last_checked_at[:-1] + "+00:00" if last_checked_at.endswith("Z") else last_checked_at
+        dt = datetime.fromisoformat(txt)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=observed_at.tzinfo)
+        age_h = (observed_at - dt).total_seconds() / 3600.0
+        if age_h < 0:
+            return "fresh"
+        return "stale" if age_h > stale_hours else "fresh"
+    except ValueError:
+        return "unknown"
+
+
+def collect_shadow_health_warnings(
+    *,
+    db_path: Path | str,
+    post_map_path: Path | str | None = None,
+    bot_state_path: Path | str | None = None,
+    configured_profiles: list[str] | None = None,
+    online_profiles: set[str] | None = None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Phase 1B-2: Strictly read-only shadow health warnings.
+    Never calls Muse, launches browser profiles, triggers quota checks, or blocks publishing.
+    Every warning includes: observed_at, last_checked_at, data_freshness, source_of_evidence.
+    """
+    import sqlite3
+
+    tz = ZoneInfo("Asia/Ho_Chi_Minh")
+    obs_dt = (now.astimezone(tz) if (now and now.tzinfo) else (now.replace(tzinfo=tz) if now else datetime.now(tz)))
+    obs_iso = obs_dt.isoformat(timespec="seconds")
+    pm_path = Path(post_map_path) if post_map_path is not None else ROOT_DIR / "social_post" / "data" / "post_map.json"
+    bs_path = Path(bot_state_path) if bot_state_path is not None else ROOT_DIR / "muse_telebot" / "muse_telebot_state.json"
+    dbp = Path(db_path)
+    warnings: list[dict[str, Any]] = []
+
+    # 1. A1 topic-to-channel mismatch (read-only)
+    if pm_path.is_file():
+        try:
+            pm = json.loads(pm_path.read_text(encoding="utf-8"))
+            pm_mtime = datetime.fromtimestamp(pm_path.stat().st_mtime, tz).isoformat(timespec="seconds")
+            routes = pm.get("routes") if isinstance(pm.get("routes"), dict) else {}
+            ch_topics = pm.get("channel_topics") if isinstance(pm.get("channel_topics"), dict) else {}
+            for rule in (pm.get("auto_rules") or []):
+                if not isinstance(rule, dict) or not rule.get("on", False):
+                    continue
+                prof = str(rule.get("profile") or "")
+                matches = [str(m).strip().lower() for m in (rule.get("match") or []) if str(m).strip()]
+                prof_routes = routes.get(prof) if isinstance(routes.get(prof), dict) else {}
+                for plat, ids in prof_routes.items():
+                    for cid in (ids or []):
+                        allowed = [str(t).strip().lower() for t in (ch_topics.get(f"{plat}:{cid}") or [])]
+                        if allowed and matches and not any(m in allowed or m == "*" for m in matches):
+                            warnings.append({
+                                "code": "a1_topic_channel_mismatch",
+                                "severity": "critical",
+                                "message": f"Rule {rule.get('id')} ({prof}: {matches}) routes to {plat}:{cid} (allowed={allowed})",
+                                "observed_at": obs_iso,
+                                "last_checked_at": pm_mtime,
+                                "data_freshness": _data_freshness(pm_mtime, obs_dt, stale_hours=72.0),
+                                "source_of_evidence": str(pm_path),
+                            })
+        except Exception as exc:
+            warnings.append({
+                "code": "a1_check_unavailable",
+                "severity": "warning",
+                "message": f"Could not read post_map.json: {type(exc).__name__}",
+                "observed_at": obs_iso,
+                "last_checked_at": "",
+                "data_freshness": "unknown",
+                "source_of_evidence": str(pm_path),
+            })
+
+    # 2. /nguon JSON vs SQLite URL count mismatch (read-only)
+    json_urls: int | None = None
+    json_mtime = ""
+    if bs_path.is_file():
+        try:
+            bs = json.loads(bs_path.read_text(encoding="utf-8"))
+            json_mtime = datetime.fromtimestamp(bs_path.stat().st_mtime, tz).isoformat(timespec="seconds")
+            refs = bs.get("reference_sources") if isinstance(bs.get("reference_sources"), dict) else {}
+            json_urls = sum(len((v or {}).get("urls") or []) for v in refs.values() if isinstance(v, dict))
+        except Exception:
+            json_urls = None
+
+    sqlite_urls: int | None = None
+    quota_map: dict[str, dict[str, str]] = {}
+    if dbp.is_file():
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "reference_sources" in tables:
+                sqlite_urls = int(conn.execute("SELECT COUNT(*) FROM reference_sources").fetchone()[0])
+            if "muse_quota_monitor_state" in tables:
+                for qr in conn.execute("SELECT * FROM muse_quota_monitor_state").fetchall():
+                    d = dict(qr)
+                    p = str(d.get("profile") or "")
+                    if p:
+                        quota_map[p] = {
+                            "status": str(d.get("status") or ""),
+                            "evidence": str(d.get("evidence") or ""),
+                            "last_checked_at": str(d.get("last_checked_at") or d.get("updated_at") or ""),
+                        }
+        except Exception:
+            sqlite_urls = None
+        finally:
+            if conn is not None:
+                conn.close()
+
+    if json_urls is not None and sqlite_urls is not None and json_urls != sqlite_urls:
+        warnings.append({
+            "code": "nguon_split_brain",
+            "severity": "warning",
+            "message": f"/nguon mismatch: JSON has {json_urls} URLs vs SQLite reference_sources has {sqlite_urls} rows",
+            "observed_at": obs_iso,
+            "last_checked_at": json_mtime,
+            "data_freshness": _data_freshness(json_mtime, obs_dt, stale_hours=48.0),
+            "source_of_evidence": f"{bs_path} vs {dbp}#reference_sources",
+        })
+
+    # 3. Independent browser & quota health model (W1 / W2-A, read-only)
+    profs = list(dict.fromkeys((configured_profiles or []) + list(quota_map.keys())))
+    for prof in profs:
+        q = quota_map.get(prof) or {}
+        q_st = q.get("status", "").upper()
+        q_at = q.get("last_checked_at", "")
+        q_freshness = _data_freshness(q_at, obs_dt, stale_hours=24.0)
+
+        if online_profiles is None:
+            browser_status = "unknown"
+        else:
+            browser_status = "online" if prof in online_profiles else "offline"
+
+        if q_st == "EXHAUSTED":
+            quota_status = "exhausted"
+        elif q_st == "CONFIRMED_AVAILABLE":
+            quota_status = "confirmed_available"
+        elif q_st == "SESSION_UNAVAILABLE":
+            quota_status = "session_unavailable"
+        else:
+            quota_status = "unknown"
+
+        # Compatibility classification field (kept for existing consumers)
+        if browser_status == "offline":
+            state = "profile_offline"
+        else:
+            state = quota_status
+
+        # W1: Suppress warning ONLY when browser is positively ONLINE AND quota is
+        # positively confirmed_available AND evidence is fresh.
+        is_fresh_confirmed = (
+            browser_status == "online"
+            and quota_status == "confirmed_available"
+            and q_freshness == "fresh"
+        )
+        if is_fresh_confirmed:
+            continue
+
+        if browser_status == "unknown" and quota_status == "confirmed_available" and q_freshness == "fresh":
+            code = "profile_health:browser_unknown"
+            severity = "info"
+            msg = (
+                f"Profile '{prof}' has fresh confirmed_available quota evidence, "
+                f"but browser status is unknown (no reliable online snapshot)"
+            )
+        elif quota_status == "confirmed_available" and q_freshness != "fresh" and browser_status != "offline":
+            code = "profile_health:confirmed_available_stale"
+            severity = "warning"
+            msg = (
+                f"Profile '{prof}' has stale/unfresh confirmed_available quota evidence "
+                f"(freshness={q_freshness}, last_checked_at={q_at or 'n/a'}); NOT currently confirmed "
+                f"(browser={browser_status})"
+            )
+        else:
+            code = f"profile_health:{state}"
+            severity = (
+                "warning"
+                if (browser_status == "offline" or quota_status in ("exhausted", "session_unavailable"))
+                else "info"
+            )
+            details = [f"browser={browser_status}", f"quota={quota_status}", f"freshness={q_freshness}"]
+            if q_at:
+                details.append(f"last_checked_at={q_at}")
+            if q_st:
+                details.append(f"raw={q_st}")
+            msg = f"Profile '{prof}' classified as {state} ({', '.join(details)})"
+
+        warnings.append({
+            "code": code,
+            "severity": severity,
+            "profile": prof,
+            "classification": state,
+            "browser_status": browser_status,
+            "quota_status": quota_status,
+            "quota_data_freshness": q_freshness,
+            "quota_last_checked_at": q_at,
+            "message": msg,
+            "observed_at": obs_iso,
+            "last_checked_at": q_at,
+            "data_freshness": q_freshness,
+            "source_of_evidence": f"{dbp}#muse_quota_monitor_state",
+        })
+
+    return warnings
+
 from .analytics import AnalyticsService
 from .analytics_telegram import _reply_html_chunks, split_html_message
 from .content_strategy import ContentStrategyScheduler
@@ -364,6 +578,7 @@ def register_channel_manager_handlers(
     source_manager: SourceManager | None = None,
     publishing_manager: PublishingManager | None = None,
     run_reference_fn: Callable[[], str] | None = None,
+    online_profiles_fn: Callable[[], set[str] | None] | None = None,
     include_social_base: bool = True,
     register_help_alias: bool = False,
     register_source_primary: bool = True,
@@ -657,6 +872,26 @@ def register_channel_manager_handlers(
             lines.append(f"• Publishing queue: {counts or 'empty'}")
         if latest_rep and latest_rep.get("overall_status") == "Critical":
             lines.append(f"• Critical report alert: {latest_rep['report_date']} (check /daily_report)")
+        try:
+            cached_online: set[str] | None = online_profiles_fn() if online_profiles_fn is not None else None
+            shadow_warnings = collect_shadow_health_warnings(
+                db_path=orch.store.db_path,
+                configured_profiles=list(cfg.get("muse_profiles") or []),
+                online_profiles=cached_online,
+            )
+            if shadow_warnings:
+                lines.append("• Shadow warnings (read-only):")
+                for sw in shadow_warnings:
+                    lines.append(
+                        f"  - [{sw['severity']}] {sw['code']}: {sw['message']} "
+                        f"(observed={sw['observed_at']}, checked={sw['last_checked_at'] or 'n/a'}, "
+                        f"freshness={sw['data_freshness']}, src={sw['source_of_evidence']})"
+                    )
+        except Exception as exc:
+            logger.exception("Shadow health warning collection failed inside /health.")
+            lines.append(
+                f"• shadow_observability_status=unavailable (reason={type(exc).__name__})"
+            )
         _reply_html_chunks(bot, m, html.escape("\n".join(lines)))
 
     help_names = ["cm_help", "help"] if register_help_alias else ["cm_help"]

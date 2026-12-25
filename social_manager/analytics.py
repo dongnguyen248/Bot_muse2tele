@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -1288,6 +1289,177 @@ class AnalyticsService:
 
         return created
 
+    # ---------- Read-only Publication Metrics (Phase 1B-1) ----------
+
+    @staticmethod
+    def _parse_iso_to_tz_date(raw_ts: Any, tz_name: str = DEFAULT_TZ) -> str | None:
+        """
+        Parses an ISO-8601 timestamp into YYYY-MM-DD in `tz_name` (Asia/Ho_Chi_Minh).
+        - Naive legacy timestamps are interpreted as `tz_name`.
+        - Explicit timezone offsets (including 'Z') are converted to `tz_name`.
+        - Empty or unparseable timestamps return None.
+        """
+        text = str(raw_ts or "").strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        tz = ZoneInfo(tz_name)
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=tz)
+        else:
+            dt = dt.astimezone(tz)
+        return dt.strftime("%Y-%m-%d")
+
+    @staticmethod
+    def _is_valid_sha256(val: Any) -> bool:
+        return bool(re.fullmatch(r"[0-9a-fA-F]{64}", str(val or "").strip()))
+
+    def compute_publication_metrics(
+        self,
+        report_date: str,
+        *,
+        db_path: Path | str | None = None,
+        tz_name: str = "",
+    ) -> dict[str, Any]:
+        """
+        Read-only publication metric calculator querying `publishing_jobs` only.
+        Never modifies any database table or counts approval records (`post_reviews`).
+        Does NOT deduplicate repeated uploads out of `platform_posts_published`.
+        Returns None metric values ONLY when the source database cannot be reliably read.
+        """
+        tz = tz_name or self.config.get("timezone") or DEFAULT_TZ
+        target_db = Path(db_path) if db_path is not None else Path(self.store.db_path)
+        base_unavailable = {
+            "status": "unavailable",
+            "report_date": report_date,
+            "timezone": tz,
+            "source": "publishing_jobs",
+            "source_coverage": "publishing_jobs_only",
+            "covers_legacy_or_external_paths": False,
+            "platform_posts_published": None,
+            "unique_profile_platform_media": None,
+            "unique_videos_published": None,
+            "confirmed_unique_videos": None,
+            "inferred_video_groups": None,
+            "duplicate_publication_records": None,
+            "published_url_recorded_count": None,
+            "publisher_reported_count": None,
+            "multiple_published_urls_per_media": [],
+            "partial_data": True,
+            "unparseable_timestamp_rows": 0,
+            "invalid_or_missing_sha_rows": 0,
+            "error": "",
+        }
+        if not target_db.is_file():
+            return {**base_unavailable, "error": f"db_not_found:{target_db.name}"}
+
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(f"file:{target_db}?mode=ro", uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            has_tbl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='publishing_jobs'"
+            ).fetchone()
+            if not has_tbl:
+                return {**base_unavailable, "error": "missing_table:publishing_jobs"}
+            rows = conn.execute(
+                """
+                SELECT publishing_job_id, content_id, platform, profile,
+                       video_path, media_sha256, status, published_url, published_at
+                FROM publishing_jobs
+                WHERE status = 'published'
+                """
+            ).fetchall()
+        except Exception as exc:
+            return {**base_unavailable, "error": f"query_error:{type(exc).__name__}:{exc}"}
+        finally:
+            if conn is not None:
+                conn.close()
+
+        platform_posts = 0
+        unique_combo: set[tuple[str, str, str]] = set()
+        confirmed_media: set[str] = set()
+        inferred_media: set[str] = set()
+        url_recorded_count = 0
+        publisher_reported = 0
+        unparseable_ts = 0
+        invalid_sha = 0
+        urls_by_combo: dict[tuple[str, str, str], list[str]] = {}
+
+        for r in rows:
+            day = self._parse_iso_to_tz_date(r["published_at"], tz)
+            if day is None:
+                unparseable_ts += 1
+                continue
+            if day != report_date:
+                continue
+
+            platform_posts += 1
+            raw_sha = str(r["media_sha256"] or "").strip().lower()
+            if self._is_valid_sha256(raw_sha):
+                media_key = raw_sha
+                confirmed_media.add(media_key)
+            else:
+                invalid_sha += 1
+                fname = Path(str(r["video_path"] or "")).name.lower()
+                media_key = f"unverified:{r['content_id']}:{fname}"
+                inferred_media.add(media_key)
+
+            profile = str(r["profile"] or "").strip()
+            platform = str(r["platform"] or "").strip().lower()
+            combo = (profile, platform, media_key)
+            unique_combo.add(combo)
+
+            pub_url = str(r["published_url"] or "").strip()
+            if pub_url:
+                url_recorded_count += 1
+                urls_by_combo.setdefault(combo, [])
+                if pub_url not in urls_by_combo[combo]:
+                    urls_by_combo[combo].append(pub_url)
+            else:
+                publisher_reported += 1
+
+        multiple_urls = [
+            {
+                "profile": k[0],
+                "platform": k[1],
+                "media_key": k[2],
+                "urls": v,
+            }
+            for k, v in urls_by_combo.items()
+            if len(v) > 1
+        ]
+        unique_combo_n = len(unique_combo)
+        dup_records = max(0, platform_posts - unique_combo_n)
+        partial = (unparseable_ts > 0) or (invalid_sha > 0)
+
+        return {
+            "status": "ok",
+            "report_date": report_date,
+            "timezone": tz,
+            "source": "publishing_jobs",
+            "source_coverage": "publishing_jobs_only",
+            "covers_legacy_or_external_paths": False,
+            "platform_posts_published": platform_posts,
+            "unique_profile_platform_media": unique_combo_n,
+            "unique_videos_published": len(confirmed_media),
+            "confirmed_unique_videos": len(confirmed_media),
+            "inferred_video_groups": len(inferred_media),
+            "duplicate_publication_records": dup_records,
+            "published_url_recorded_count": url_recorded_count,
+            "publisher_reported_count": publisher_reported,
+            "multiple_published_urls_per_media": multiple_urls,
+            "partial_data": partial,
+            "unparseable_timestamp_rows": unparseable_ts,
+            "invalid_or_missing_sha_rows": invalid_sha,
+            "error": "",
+        }
+
     # ---------- Daily Management Report (8 sections) ----------
 
     def build_daily_report(
@@ -1307,6 +1479,9 @@ class AnalyticsService:
         tz_name = self.config["timezone"]
         cur_dt = now_in_tz(tz_name, now)
         rdate = report_date or cur_dt.strftime("%Y-%m-%d")
+        pub_metrics = self.compute_publication_metrics(rdate, tz_name=tz_name)
+        if videos_published_today is None:
+            videos_published_today = pub_metrics["unique_videos_published"]
 
         # Gather latest metric per platform (recent_posts window)
         platform_status: dict[str, Any] = {}
@@ -1384,12 +1559,41 @@ class AnalyticsService:
 
         summary = {
             "videos_published_today": videos_published_today,
+            "platform_posts_published": pub_metrics["platform_posts_published"],
+            "unique_profile_platform_media": pub_metrics["unique_profile_platform_media"],
+            "unique_videos_published": pub_metrics["unique_videos_published"],
+            "confirmed_unique_videos": pub_metrics["confirmed_unique_videos"],
+            "inferred_video_groups": pub_metrics["inferred_video_groups"],
+            "duplicate_publication_records": pub_metrics["duplicate_publication_records"],
+            "published_url_recorded_count": pub_metrics["published_url_recorded_count"],
+            "publisher_reported_count": pub_metrics["publisher_reported_count"],
+            "multiple_published_urls_per_media": pub_metrics["multiple_published_urls_per_media"],
+            "publication_source": pub_metrics["source"],
+            "publication_source_coverage": pub_metrics["source_coverage"],
+            "covers_legacy_or_external_paths": pub_metrics["covers_legacy_or_external_paths"],
+            "publication_metrics_status": pub_metrics["status"],
+            "publication_metrics_partial": pub_metrics["partial_data"],
             "total_views": total_views if has_any_views else None,
             "total_interactions": total_interactions if has_any_inter else None,
             "follower_growth_7d": follower_growth if has_foll_delta else None,
             "platforms_operational": f"{ok_count}/3",
             "incidents_count": len(issues),
         }
+
+        pub_detail = ""
+        if pub_metrics["status"] == "ok":
+            pub_detail = (
+                f" (scope={pub_metrics['source_coverage']}, "
+                f"posts={pub_metrics['platform_posts_published']}, "
+                f"unique_combo={pub_metrics['unique_profile_platform_media']}, "
+                f"confirmed_videos={pub_metrics['confirmed_unique_videos']}, "
+                f"inferred_groups={pub_metrics['inferred_video_groups']}, "
+                f"duplicates={pub_metrics['duplicate_publication_records']}, "
+                f"url_recorded={pub_metrics['published_url_recorded_count']}, "
+                f"publisher_reported={pub_metrics['publisher_reported_count']}"
+                + (", partial=true" if pub_metrics["partial_data"] else "")
+                + ")"
+            )
 
         # Render 8-section HTML report
         lines: list[str] = [
@@ -1398,7 +1602,7 @@ class AnalyticsService:
             f"Overall status: <b>{_esc(overall_status)}</b>",
             "",
             "<b>1. Executive Summary</b>",
-            f"• Videos published today: {_fmt(videos_published_today)}",
+            f"• Videos published today: {_fmt(videos_published_today)}{_esc(pub_detail)}",
             f"• Total views (recent posts): {_fmt(summary['total_views'])}",
             f"• Total interactions: {_fmt(summary['total_interactions'])}",
             f"• Follower growth (7d): {_fmt(summary['follower_growth_7d'])}",
