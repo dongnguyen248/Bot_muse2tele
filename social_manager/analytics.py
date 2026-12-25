@@ -1580,10 +1580,10 @@ class AnalyticsService:
             "incidents_count": len(issues),
         }
 
-        pub_detail = ""
+        pub_detail_line = ""
         if pub_metrics["status"] == "ok":
-            pub_detail = (
-                f" (scope={pub_metrics['source_coverage']}, "
+            pub_detail_line = (
+                f"scope={pub_metrics['source_coverage']}, "
                 f"posts={pub_metrics['platform_posts_published']}, "
                 f"unique_combo={pub_metrics['unique_profile_platform_media']}, "
                 f"confirmed_videos={pub_metrics['confirmed_unique_videos']}, "
@@ -1592,7 +1592,6 @@ class AnalyticsService:
                 f"url_recorded={pub_metrics['published_url_recorded_count']}, "
                 f"publisher_reported={pub_metrics['publisher_reported_count']}"
                 + (", partial=true" if pub_metrics["partial_data"] else "")
-                + ")"
             )
 
         # Render 8-section HTML report
@@ -1602,7 +1601,11 @@ class AnalyticsService:
             f"Overall status: <b>{_esc(overall_status)}</b>",
             "",
             "<b>1. Executive Summary</b>",
-            f"• Videos published today: {_fmt(videos_published_today)}{_esc(pub_detail)}",
+            f"• Videos published today: {_fmt(videos_published_today)}",
+        ]
+        if pub_detail_line:
+            lines.append(f"• Publication details: {_esc(pub_detail_line)}")
+        lines.extend([
             f"• Total views (recent posts): {_fmt(summary['total_views'])}",
             f"• Total interactions: {_fmt(summary['total_interactions'])}",
             f"• Follower growth (7d): {_fmt(summary['follower_growth_7d'])}",
@@ -1610,7 +1613,7 @@ class AnalyticsService:
             f"• Incidents: {len(issues)}",
             "",
             "<b>2. Platform Performance</b>",
-        ]
+        ])
         for plat, label in (("tiktok", "TikTok"), ("youtube", "YouTube"), ("fanpage", "Facebook")):
             info = platform_status[plat]
             m = info["metric"]
