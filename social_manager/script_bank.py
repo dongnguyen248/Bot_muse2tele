@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 import uuid
@@ -69,7 +70,7 @@ def _norm_sha(text: str) -> str:
 
 
 def init_script_bank_schema(db_path: Path | str | None = None) -> None:
-    """Explicitly creates script_bank table and index (idempotent)."""
+    """Explicitly creates script_bank tables and index (idempotent)."""
     p = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
     p.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(p))
@@ -78,6 +79,84 @@ def init_script_bank_schema(db_path: Path | str | None = None) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+def check_script_bank_schema(db_path: Path | str | None = None) -> dict[str, Any]:
+    """
+    Strictly read-only check for Script Bank schema readiness.
+    NEVER creates tables implicitly.
+    """
+    p = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+    required = ("script_bank", "script_bank_weekly_runs")
+    if not p.is_file():
+        return {"ready": False, "status": "SCRIPT_BANK_MIGRATION_REQUIRED", "missing_tables": list(required)}
+    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    try:
+        existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        conn.close()
+    missing = [t for t in required if t not in existing]
+    if missing:
+        return {"ready": False, "status": "SCRIPT_BANK_MIGRATION_REQUIRED", "missing_tables": missing}
+    return {"ready": True, "status": "READY", "missing_tables": []}
+
+
+def build_openai_script_generator(
+    canonical_strategy: dict[str, Any] | None = None,
+    *,
+    model: str | None = None,
+    client_factory: Callable[[], Any] | None = None,
+) -> Callable[[str, int], list[dict[str, str]]] | None:
+    """
+    Adapts the repository's existing OpenAI Responses API (`muse_telebot/khach.py`)
+    for TEXT-ONLY weekly script generation (zero Muse video credits).
+
+    Returns None when credentials (`OPENAI_API_KEY`) or the `openai` package are
+    unavailable (unless a mock `client_factory` is explicitly injected for tests).
+    """
+    if client_factory is None and not os.environ.get("OPENAI_API_KEY"):
+        return None
+
+    chosen_model = str(model or os.environ.get("OPENAI_SCRIPT_MODEL") or "gpt-6-luna").strip()
+    strat = canonical_strategy or {}
+    char_cfg = strat.get("canonical_character") if isinstance(strat.get("canonical_character"), dict) else {}
+    char_name = str(char_cfg.get("display_name") or "Lieu Nhu Yen")
+    char_tone = str(char_cfg.get("tone") or "calm, reflective, grounded")
+
+    def _get_client() -> Any:
+        if client_factory is not None:
+            return client_factory()
+        import openai  # lazy import so missing optional package never breaks bot startup
+
+        return openai.OpenAI(timeout=60, max_retries=2)
+
+    def _generate(category: str, count: int) -> list[dict[str, str]]:
+        if count <= 0:
+            return []
+        client = _get_client()
+        prompt = (
+            f"Generate {count} distinct short-video text scripts for category '{category}' "
+            f"using canonical character '{char_name}' (tone: {char_tone}). "
+            f"Return strictly a JSON array of objects with keys 'title' and 'script_text'."
+        )
+        resp = client.responses.create(model=chosen_model, input=prompt)
+        raw_text = str(getattr(resp, "output_text", "") or "").strip()
+        if not raw_text:
+            return []
+        parsed = json.loads(raw_text)
+        if not isinstance(parsed, list):
+            return []
+        out: list[dict[str, str]] = []
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            body = str(item.get("script_text") or "").strip()
+            if title and body:
+                out.append({"title": title, "script_text": body})
+        return out
+
+    return _generate
 
 
 class ScriptBank:

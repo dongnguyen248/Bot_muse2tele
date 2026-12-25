@@ -398,8 +398,15 @@ class MasterDailyCoordinator:
       - Crash-safe recovery without blind regeneration or republishing
     """
 
-    def __init__(self, db_path: Path | str | None = None, *, auto_migrate: bool = False) -> None:
+    def __init__(
+        self,
+        db_path: Path | str | None = None,
+        *,
+        auto_migrate: bool = False,
+        script_bank: Any | None = None,
+    ) -> None:
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+        self.script_bank = script_bank
         self._lock = threading.Lock()
         # Phase 2.1: NEVER implicitly create tables on normal startup unless explicitly opted in.
         if auto_migrate:
@@ -719,6 +726,12 @@ class MasterDailyCoordinator:
         if camp["state"] == "RESERVED":
             if dispatch_fn is None:
                 return {"status": "RESERVED", "reason": "no_dispatch_fn", "campaign": camp}
+            reserved_script: dict[str, Any] | None = None
+            if self.script_bank is not None:
+                reserved_script = self.script_bank.reserve_next(camp["category"], camp["campaign_id"], now=now)
+                if reserved_script is not None:
+                    camp["script_id"] = reserved_script["script_id"]
+                    camp["script_text"] = reserved_script["script_text"]
             with self._immediate_tx() as conn:
                 conn.execute(
                     "UPDATE master_daily_campaigns SET state='GENERATING', updated_at=? WHERE campaign_id=? AND state='RESERVED'",
@@ -727,18 +740,26 @@ class MasterDailyCoordinator:
             try:
                 gen = dispatch_fn(camp) or {}
             except Exception as exc:
+                if self.script_bank is not None and reserved_script is not None:
+                    self.script_bank.mark_uncertain(reserved_script["script_id"], camp["campaign_id"])
                 self._set_campaign(camp["campaign_id"], state="UNCERTAIN", failure_reason=f"dispatch_exception:{type(exc).__name__}", now=now)
                 return {"status": "UNCERTAIN", "campaign": self.get_campaign(business_date)}
 
             gen_status = str(gen.get("status") or "").lower()
             if gen_status == "uncertain":
+                if self.script_bank is not None and reserved_script is not None:
+                    self.script_bank.mark_uncertain(reserved_script["script_id"], camp["campaign_id"])
                 self._set_campaign(camp["campaign_id"], state="UNCERTAIN", failure_reason=str(gen.get("reason") or "external_uncertain"), now=now)
                 return {"status": "UNCERTAIN", "campaign": self.get_campaign(business_date)}
             if gen_status == "quota_exhausted":
+                if self.script_bank is not None and reserved_script is not None:
+                    self.script_bank.release_reservation(reserved_script["script_id"], camp["campaign_id"])
                 self.release_worker_lease(camp["selected_worker_id"], camp["campaign_id"], succeeded=False, quota_status="EXHAUSTED", last_error="quota_exhausted", now=now)
                 self._set_campaign(camp["campaign_id"], state="FAILED", failure_reason="external_quota_exhausted", now=now)
                 return {"status": "FAILED", "campaign": self.get_campaign(business_date)}
             if gen_status != "completed" or not gen.get("video_path"):
+                if self.script_bank is not None and reserved_script is not None:
+                    self.script_bank.release_reservation(reserved_script["script_id"], camp["campaign_id"])
                 self.release_worker_lease(camp["selected_worker_id"], camp["campaign_id"], succeeded=False, last_error=str(gen.get("reason") or "generation_failed"), now=now)
                 self._set_campaign(
                     camp["campaign_id"],
@@ -749,6 +770,8 @@ class MasterDailyCoordinator:
                 )
                 return {"status": "FAILED", "campaign": self.get_campaign(business_date)}
 
+            if self.script_bank is not None and reserved_script is not None:
+                self.script_bank.mark_consumed(reserved_script["script_id"], camp["campaign_id"], now=now)
             vpath = str(gen["video_path"])
             sha = str(gen.get("media_sha256") or "") or (file_sha256(vpath) if Path(vpath).is_file() else "")
             self._set_campaign(camp["campaign_id"], state="GENERATED", asset_path=vpath, asset_sha256=sha, now=now)

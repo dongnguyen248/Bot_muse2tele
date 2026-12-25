@@ -107,6 +107,7 @@ channel_manager = UnifiedChannelManager()
 sm_orch = channel_manager.social
 daily_mgmt_scheduler: DailyManagementReportScheduler | None = None
 stage_d_loop: StageDOrchestratorLoop | None = None
+weekly_script_bank_scheduler: Any | None = None
 import browser_keeper  # noqa: E402  (tat trinh duyet Muse ranh lau, mo lai khi co viec, khoi dong lai dinh ky)
 import auto_review  # noqa: E402  (tu duyet dang theo chu de / tag khi diem bot dat nguong, /tuduyet)
 import video_names  # noqa: E402  (quy tac dat ten video theo tieu de: chong dang trung, ban sua thay ban cu)
@@ -9680,8 +9681,6 @@ def engage_text():
     off = engage_jobs.load_config()["off"]
     if off:
         lines.append(f"Không vào tương tác: {html.escape(', '.join(off))}")
-    lines.append("Facebook: chỉ tương tác bằng Trang riêng của từng profile, không dùng nick cá nhân.")
-    recent = engage_jobs.recent(6)
     if recent:
         lines.append("\n<b>Gần đây</b>")
         for c in recent:
@@ -15220,10 +15219,47 @@ def main():
                     bool(cm_config.get("video_automation_enabled")), channel_manager.get_owner())
     if not admin_id():
         print(f"\n>>> Mo Telegram, tim @{me.username} va gui /start de bat dau cau hinh. <<<\n")
+    # Phase 2.4: Wire WeeklyScriptBankScheduler explicitly (NEVER auto-create DB schema at startup).
+    global weekly_script_bank_scheduler
+    try:
+        from social_manager.script_bank import (
+            ScriptBank,
+            WeeklyScriptBankScheduler,
+            build_openai_script_generator,
+            check_script_bank_schema,
+        )
+        _sb_db = ROOT / "social_manager" / "data" / "social_manager.db"
+        _sb_schema = check_script_bank_schema(_sb_db)
+        if not _sb_schema.get("ready"):
+            logger.warning(
+                "SCRIPT_BANK_MIGRATION_REQUIRED: missing=%s (weekly scheduler disabled; run init_script_bank_schema explicitly).",
+                _sb_schema.get("missing_tables"),
+            )
+            weekly_script_bank_scheduler = None
+        else:
+            _sb_strat = (getattr(channel_manager, "strategy_config_result", {}) or {}).get("config") or {}
+            _sb_gen = build_openai_script_generator(_sb_strat)
+            _sb_bank = ScriptBank(_sb_db)
+            _sb_sched = WeeklyScriptBankScheduler(
+                _sb_bank,
+                generator_fn=_sb_gen,
+                notify_fn=(lambda txt: bot.send_message(admin_id(), txt)) if admin_id() else None,
+            )
+            if _sb_sched.start():
+                weekly_script_bank_scheduler = _sb_sched
+                logger.info(
+                    "WeeklyScriptBankScheduler started (Monday 07:00 Asia/Ho_Chi_Minh, provider=%s).",
+                    "openai_text" if _sb_gen is not None else "MISSING_PROVIDER",
+                )
+    except Exception:
+        weekly_script_bank_scheduler = None
+        logger.exception("WeeklyScriptBankScheduler failed to start; continuing bot polling.")
     logger.info(f"Bot @{me.username} da chay.")
     try:
         bot.infinity_polling(timeout=30, long_polling_timeout=30)
     finally:
+        if weekly_script_bank_scheduler is not None:
+            weekly_script_bank_scheduler.stop(timeout=5.0)
         if stage_d_loop is not None:
             stage_d_loop.stop(timeout=5.0)
         if daily_mgmt_scheduler is not None:
