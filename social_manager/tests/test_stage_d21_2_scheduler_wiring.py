@@ -139,3 +139,77 @@ def test_orchestrator_start_is_idempotent_with_quota_wiring(tmp_path: Path):
     assert loop.start() is False
     loop.stop(timeout=3.0)
     assert loop.is_running is False
+
+
+def test_stale_dispatch_sends_single_deduplicated_telegram_alert_after_2h(tmp_path: Path):
+    import os
+    from social_manager.muse_dispatch import MuseDispatchAdapter
+
+    db = tmp_path / "stale_alert.db"
+    qroot = tmp_path / "social_queue"
+    (qroot / "Lieu Nhu Yen").mkdir(parents=True)
+
+    um = UnifiedChannelManager(
+        db_path=db,
+        social_data_dir=tmp_path,
+        strategy_config={
+            "enabled": True,
+            "daily_window_hours": [0, 24],
+            "rotation_start_date": "2026-12-23",
+            "rotation": ["life_philosophy", "fitness"],
+            "categories": {},
+        },
+    )
+    um.set_owner("channel_manager", actor="test")
+
+    adapter = MuseDispatchAdapter(
+        db_path=db,
+        chat_lookup_fn=lambda p: {"profile": p, "tg": "-1/424"},
+        muse_send_fn=lambda _c, _p, **_kw: (True, "submitted"),
+    )
+    alerts = []
+    loop = StageDOrchestratorLoop(
+        um,
+        "Lieu Nhu Yen",
+        config={"content_strategy_enabled": True, "analytics_enabled": False},
+        dispatch_fn=adapter,
+        video_queue_root=qroot,
+        notify_fn=lambda m: (alerts.append(m), True)[1],
+        stale_dispatch_alert_seconds=7200.0,
+    )
+
+    t0 = datetime.now(timezone.utc)
+    loop.tick(now=t0)
+    # 1 hour later -> NOT yet stale, no alert
+    loop.tick(now=t0 + timedelta(hours=1))
+    assert alerts == []
+
+    # Force dispatched_at to 3h ago -> sends EXACTLY ONE alert
+    with um.strategy._immediate_tx() as conn:
+        conn.execute(
+            "UPDATE muse_dispatch_log SET dispatched_at=?",
+            ((t0 - timedelta(hours=3)).isoformat(timespec="seconds"),),
+        )
+    loop.tick(now=t0 + timedelta(minutes=1))
+    assert len(alerts) == 1
+    assert "chưa có file .mp4 thành phẩm" in alerts[0]
+
+    # Repeated tick -> deduplicated (still 1 alert!)
+    loop.tick(now=t0 + timedelta(minutes=10))
+    assert len(alerts) == 1
+
+
+def test_pick_theme_deduplicates_case_insensitively(tmp_path: Path):
+    from social_manager.content_strategy import ContentStrategyScheduler
+
+    strat = ContentStrategyScheduler(db_path=tmp_path / "theme.db")
+    themes = ["Quiet discipline builds lasting freedom", "Fresh new theme"]
+    with strat._immediate_tx() as conn:
+        conn.execute(
+            """INSERT INTO content_strategy_jobs(
+                   job_key, profile, category, topic_label, day, slot, theme, prompt, status, created_at, updated_at
+               ) VALUES('k1', 'Lieu Nhu Yen', 'life_philosophy', 'Life Philosophy', '2026-12-23', 'daily',
+                        'Quiet Discipline Builds Lasting Freedom', 'p', 'completed', '2026-12-23', '2026-12-23')"""
+        )
+        picked = strat._pick_theme(conn, "Lieu Nhu Yen", "life_philosophy", themes, seed=0)
+    assert picked == "Fresh new theme"

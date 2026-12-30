@@ -15199,6 +15199,8 @@ def main():
                 quota_monitor=_quota_mon,
                 quota_snapshot_fn=inspect_running_profile_quota,
                 quota_reassess_interval_seconds=86400.0,
+                notify_fn=_notify_quota_admin,
+                stale_dispatch_alert_seconds=7200.0,
             )
             if _sd_loop.start():
                 stage_d_loop = _sd_loop

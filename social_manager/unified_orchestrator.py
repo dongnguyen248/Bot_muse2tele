@@ -329,6 +329,8 @@ class StageDOrchestratorLoop:
         quota_monitor: Any | None = None,
         quota_snapshot_fn: Callable[[str], dict[str, Any] | None] | None = None,
         quota_reassess_interval_seconds: float = 86400.0,
+        notify_fn: Callable[[str], bool] | None = None,
+        stale_dispatch_alert_seconds: float = 7200.0,
     ) -> None:
         self.manager = manager
         self.profile = profile
@@ -343,6 +345,8 @@ class StageDOrchestratorLoop:
         self.quota_monitor = quota_monitor
         self.quota_snapshot_fn = quota_snapshot_fn
         self.quota_reassess_interval_seconds = float(quota_reassess_interval_seconds)
+        self.notify_fn = notify_fn
+        self.stale_dispatch_alert_seconds = max(60.0, float(stale_dispatch_alert_seconds))
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -492,6 +496,7 @@ class StageDOrchestratorLoop:
                 continue
             candidates.append(mp4)
         if not candidates:
+            self._maybe_alert_stale_dispatch(job, disp, disp_ts, cur_ts)
             return None
         candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         chosen = candidates[0]
@@ -500,6 +505,64 @@ class StageDOrchestratorLoop:
             job["id"], job["job_key"], chosen,
         )
         return self.complete_and_publish(int(job["id"]), str(chosen))
+
+    def _maybe_alert_stale_dispatch(
+        self,
+        job: dict[str, Any],
+        disp: dict[str, Any],
+        disp_ts: float,
+        cur_ts: float,
+    ) -> bool:
+        """Sends a single deduplicated Telegram alert when a dispatched job waits past stale_dispatch_alert_seconds."""
+        elapsed = cur_ts - disp_ts
+        if elapsed < self.stale_dispatch_alert_seconds or self.notify_fn is None:
+            return False
+        job_key = str(job.get("job_key") or "").strip()
+        if not job_key:
+            return False
+        setting_key = "stale_dispatch_alerted_keys"
+        with self.manager.strategy._immediate_tx() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key=?", (setting_key,)).fetchone()
+            try:
+                alerted = json.loads(row["value"]) if row else []
+                if not isinstance(alerted, list):
+                    alerted = []
+            except (TypeError, ValueError):
+                alerted = []
+            if job_key in alerted:
+                return False
+        hours = elapsed / 3600.0
+        msg = (
+            f"⚠️ Job tạo video bị treo quá {hours:.1f} giờ chưa có file .mp4 thành phẩm\n"
+            f"• Job: {job_key}\n"
+            f"• Chủ đề: {job.get('category', '')} — {job.get('theme', '')}\n"
+            f"• Profile Muse: {disp.get('profile') or self.profile}\n"
+            f"• Trạng thái dispatch: {disp.get('status', '')}\n"
+            "• Gợi ý: mở topic Muse để kiểm tra (bị chặn an toàn, hết quota tuần, hay mới có bản -draft.mp4)."
+        )
+        try:
+            sent = bool(self.notify_fn(msg))
+        except Exception:
+            logging.getLogger(__name__).exception("Stale dispatch alert failed for job_key=%s", job_key)
+            return False
+        if sent:
+            with self.manager.strategy._immediate_tx() as conn:
+                row = conn.execute("SELECT value FROM settings WHERE key=?", (setting_key,)).fetchone()
+                try:
+                    alerted = json.loads(row["value"]) if row else []
+                    if not isinstance(alerted, list):
+                        alerted = []
+                except (TypeError, ValueError):
+                    alerted = []
+                if job_key not in alerted:
+                    alerted.append(job_key)
+                    alerted = alerted[-100:]
+                conn.execute(
+                    """INSERT INTO settings(key, value, updated_at) VALUES(?, ?, ?)
+                       ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                    (setting_key, json.dumps(alerted, ensure_ascii=False), datetime.now().isoformat(timespec="seconds")),
+                )
+        return sent
 
     def _guarded_dispatch(self, job: dict[str, Any]) -> bool:
         if self.canary_guard is not None:

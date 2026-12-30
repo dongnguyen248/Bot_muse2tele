@@ -80,7 +80,7 @@ DEFAULT_CATEGORIES: dict[str, dict[str, Any]] = {
         "per_day": 1,
         "window_hours": [7, 22],
         "seed_themes": [
-            "Discipline is often quieter than motivation: the value of ordinary days",
+            "Keeping one small promise to yourself each morning builds self-trust",
             "Outgrowing comparison by measuring who you were six months ago",
             "Not every opinion deserves a reaction: protecting mental clarity",
             "How small unglamorous habits quietly reshape the direction of a year",
@@ -389,10 +389,11 @@ class ContentStrategyScheduler:
             "SELECT theme FROM content_strategy_jobs WHERE profile=? AND category=? ORDER BY id DESC LIMIT ?",
             (profile, category, max(1, len(themes) - 1)),
         ).fetchall()
-        recent = {r["theme"] for r in rows}
+        norm = lambda s: " ".join(str(s or "").lower().split())
+        recent = {norm(r["theme"]) for r in rows}
         for offset in range(len(themes)):
             candidate = themes[(seed + offset) % len(themes)]
-            if candidate not in recent:
+            if norm(candidate) not in recent:
                 return candidate
         return themes[seed % len(themes)]
 
