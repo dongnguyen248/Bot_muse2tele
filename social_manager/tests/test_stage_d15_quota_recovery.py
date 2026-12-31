@@ -240,3 +240,11 @@ def test_pick_rotating_available_profile_alternates_and_skips_exhausted(tmp_path
     # allow_unverified=False skips AVAILABLE_UNVERIFIED when only unverified exists
     mon.check_once("dacdong.na", lambda: {"url": "https://muse.ai/", "logged_in": True, "banner_checked": True})
     assert mon.pick_rotating_available_profile(profs, now=d0, allow_unverified=False)["selected"] is None
+
+    # Owner-confirmed 'AVAILABLE' status MUST be selected (even with allow_unverified=False)
+    with mon._immediate_tx() as conn:
+        conn.execute(
+            "UPDATE muse_quota_monitor_state SET status='AVAILABLE', evidence='owner_confirmed_remaining_quota' WHERE profile='dacdong.na'"
+        )
+    r_avail = mon.pick_rotating_available_profile(profs, anchor_date="2026-12-23", now=d0, allow_unverified=False)
+    assert r_avail["selected"] == "dacdong.na" and r_avail["reason"] == "AVAILABLE"

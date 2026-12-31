@@ -488,7 +488,7 @@ class MuseQuotaRecoveryMonitor:
             checked.append({"profile": prof, "status": status})
             if status in blocked_statuses:
                 continue
-            if status == "RECOVERY_CONFIRMED":
+            if status in ("RECOVERY_CONFIRMED", "AVAILABLE"):
                 return {"selected": prof, "reason": status, "checked": checked, "preferred": ordered[0]}
             if allow_unverified and status in ("AVAILABLE_UNVERIFIED", "UNKNOWN"):
                 return {"selected": prof, "reason": status, "checked": checked, "preferred": ordered[0]}
